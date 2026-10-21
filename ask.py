@@ -11,7 +11,7 @@ from rich.markdown import Markdown
 # Initialize Architecture
 from assets.context import AskContext
 from assets.core import defaults
-from assets.agent import Agent
+from assets.agent import Agent, scrub_hallucinated_ids
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
 
 def _load_api_modules():
@@ -104,6 +104,27 @@ _load_evaluator_modules()
 _load_hook_modules()
 
 console = Console()
+
+# --- tool dispatch funnel (lifted from main() verbatim; sole handler-await site) ---
+async def _run_tool(tc, ctx, agent, internal_msgs):
+    name = tc['function']['name']
+    console.print(f"[dim]  → Running: {name}...[/dim]")
+    try:
+        tc_args = json.loads(tc['function']['arguments'])
+    except:
+        tc_args = {}
+    try:
+        if name not in TOOL_REGISTRY:
+            res = f"Unknown tool {name}"
+        elif not agent.is_tool_allowed(name):
+            console.print(f"[bold red]  ✖ Denied: {name} is not permitted in state '{agent.state_name}'.[/bold red]")
+            res = f"Error: Tool '{name}' is not permitted in active state '{agent.state_name}'."
+        else:
+            res = await TOOL_REGISTRY[name]["handler"](ctx, agent, tc_args, internal_msgs)
+    except Exception as e:
+        res = f"Tool Execution Error: {str(e)}"
+    return {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": str(res)}
+
 
 def _resolve_assets_dir():
     """Standardized path resolver matching _load_tool_modules() fallbacks."""
@@ -607,6 +628,11 @@ async def main():
                     if "tokens" in loaded:
                         ctx.current_tokens = loaded["tokens"]
                     internal_msgs = loaded.get("messages", [])
+                    if internal_msgs and agent.gc_active():
+                        live_ids = {m.get("id") for m in internal_msgs}
+                        for m in internal_msgs:
+                            if m.get("role") in ("assistant", "user") and m.get("content"):
+                                m["content"] = scrub_hallucinated_ids(m["content"], live_ids)
         except: pass
 
     if not internal_msgs:
@@ -683,9 +709,10 @@ async def main():
         # Pass internal_msgs directly — agent handles ID injection inline
         payload = await agent.get_api_payload(internal_msgs, fresh_ctx, interactive=args.interactive)
 
-        # Inject the active session model into the payload
-        if ctx.config.get("model"):
-            payload["model"] = ctx.config["model"]
+        # Inject the active session model into the payload via driver
+        model = ctx.config.get("model")
+        if model:
+            payload["model"] = ctx.driver.format_model_name(model) if hasattr(ctx, "driver") and ctx.driver else model
 
         with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...", style="cyan"), transient=True) as live:
             # --- API EXECUTION WITH RETRY ON WARMUP ---
@@ -738,7 +765,10 @@ async def main():
             if not response_msg:
                 break
 
-        ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": response_msg.get('content') or "", "gc": False}
+        raw_content = response_msg.get('content') or ""
+        if agent.gc_active():
+            raw_content = scrub_hallucinated_ids(raw_content, {m.get("id") for m in internal_msgs})
+        ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": raw_content, "gc": False}
         if "tool_calls" in response_msg:
             ast_msg["tool_calls"] = response_msg["tool_calls"]
 
@@ -753,25 +783,10 @@ async def main():
         if "tool_calls" in response_msg:
             console.print(f"\n[bold cyan]🔧 Executing {len(response_msg['tool_calls'])} tool(s)...[/bold cyan]")
 
-            async def run_tool(tc):
-                name = tc['function']['name']
-                console.print(f"[dim]  → Running: {name}...[/dim]")
-                try:
-                    tc_args = json.loads(tc['function']['arguments'])
-                except:
-                    tc_args = {}
-                try:
-                    if name in TOOL_REGISTRY:
-                        res = await TOOL_REGISTRY[name]["handler"](ctx, agent, tc_args, internal_msgs)
-                    else:
-                        res = f"Unknown tool {name}"
-                except Exception as e:
-                    res = f"Tool Execution Error: {str(e)}"
-                return {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": str(res)}
 
             results = []
             for tc in response_msg["tool_calls"]:
-                results.append(await run_tool(tc))
+                results.append(await _run_tool(tc, ctx, agent, internal_msgs))
             internal_msgs.extend(results)
 
             # Filter out gc'd messages so they never appear again

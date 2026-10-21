@@ -1,10 +1,40 @@
 # agent.py
+import re
 import json
 import time
 import copy
 import asyncio
 import subprocess
+from typing import Any, Dict, Tuple
 from .core.registry import TOOL_REGISTRY
+from .core.models import ModelResolver
+from .core.validation import validate_context_providers, safe_merge_mappings
+
+# --- gc ID-hallucination scrub (whitelist form; gate mirrored at call sites) ---
+_ID_BRACKETED = re.compile(r"\[(?P<tok>(?:usr|ast|msg)_[0-9a-f]{6}|sys)\] ?")
+_ID_BARE = re.compile(r"(?<![0-9a-f_])(?:usr|ast|msg)_[0-9a-f]{6}(?![0-9a-f])")
+_CODE_SPAN = re.compile(r"(```.*?```|`[^`\n]*`)", re.S)
+
+def _scrub_segment(text, live_ids):
+    def _bracket(m):
+        return m.group(0) if m.group("tok") in live_ids else ""
+    def _bare(m):
+        return m.group(0) if m.group(0) in live_ids else ""
+    text = _ID_BRACKETED.sub(_bracket, text)
+    text = _ID_BARE.sub(_bare, text)
+    return text
+
+def scrub_hallucinated_ids(content, live_ids):
+    """Strip ID-shaped tokens that are NOT in live_ids, outside code spans.
+    A fabricated reference dies; a real one (matching a live message id) survives.
+    Bracketed removal consumes one trailing space; bare removal leaves spacing."""
+    if not content:
+        return content
+    parts = _CODE_SPAN.split(content)
+    return "".join(
+        p if i % 2 else _scrub_segment(p, live_ids)
+        for i, p in enumerate(parts)
+    )
 
 class Agent:
     async def _resolve_cmd(self, cmd: str) -> str:
@@ -64,13 +94,21 @@ class Agent:
         resolved = {}
 
         dynamic_state_cfg = self.dynamic_states.get(self.state_name, {})
-        dynamic_providers = dynamic_state_cfg.get("context_providers", {})
 
-        all_providers = {
-            **self._raw_commands,
-            **self._state_commands.get(self.state_name, {}),
-            **dynamic_providers
-        }
+        # Validate and normalize context_providers using shared utility
+        # This prevents TypeError: 'str' object is not a mapping when {**x} is used
+        validated_dynamic_providers, _ = validate_context_providers(
+            dynamic_state_cfg.get("context_providers")
+        )
+
+        # Provider tables may be absent OR present-but-not-a-mapping (an LLM-authored
+        # dynamic state can carry context_providers: ""). Use safe_merge_mappings
+        # which coerces any non-mapping to {} before merging.
+        all_providers = safe_merge_mappings(
+            self._raw_commands,
+            self._state_commands.get(self.state_name, {}),
+            validated_dynamic_providers
+        )
 
         async def resolve_one(key, cfg):
             # Default to 'shell' if not specified for backward compatibility
@@ -116,6 +154,24 @@ class Agent:
         final_context["current_model"] = str(self.ctx.config.get("model", "unknown"))
 
         return final_context
+
+    def gc_active(self) -> bool:
+        """True iff the active state grants the gc tool (static or dynamic)."""
+        all_states = {**self.states, **self.dynamic_states}
+        cfg = all_states.get(self.state_name) or {}
+        return "gc" in cfg.get("allowed_tools", [])
+
+    def is_tool_allowed(self, tool_name: str) -> bool:
+        """Effective per-state tool whitelist: the single source of truth.
+
+        Mirrors get_api_payload's assembly rule: an uninitialized agent may
+        only set_state; otherwise the active state's allowed_tools (dynamic
+        shadows static) intersected with the agent profile's tools."
+        """
+        if self.state_name not in self.states and self.state_name not in self.dynamic_states:
+            return tool_name == "set_state"
+        active = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name) or {}
+        return tool_name in active.get("allowed_tools", []) and tool_name in self.profile.get("tools", [])
 
     def _inject_ids_inline(self, messages):
         """Prepend message IDs inline to each message's content when gc is available.
@@ -168,18 +224,63 @@ class Agent:
         # Dynamic states: created at runtime by the agent
         self.dynamic_states = {}
 
+    def _resolve_model_meta(self) -> dict:
+        """Best-effort model capability map (cached, offline-safe, no hot-path I/O).
+
+        Prefers the on-disk model directory (config.models_dir / model) via the
+        pure ModelResolver.inspect(); when it is not resolvable (e.g. remote
+        OpenAI endpoints) neutral defaults are used so the plain dialect wins.
+        Server context is folded from the already-known ctx.max_tokens.
+        """
+        cache = getattr(self, "_model_meta_cache", None)
+        if cache is None:
+            cache = {}
+            self._model_meta_cache = cache
+
+        model = ((self.ctx.config.get("model") if self.ctx else None) or "")
+        if model in cache:
+            return cache[model]
+
+        base = ModelResolver.default_metadata()
+        try:
+            import os
+            from pathlib import Path
+            driver_cfg = getattr(self.ctx.driver, "config", {}) if self.ctx else {}
+            models_dir = driver_cfg.get("models_dir") or (self.ctx.config.get("models_dir") if self.ctx else "")
+            if models_dir and model:
+                candidate = Path(os.path.expanduser(models_dir)) / model
+                if candidate.is_dir():
+                    base = ModelResolver.inspect(candidate)
+                else:
+                    cand_alias = Path(os.path.expanduser(models_dir)) / model.replace(":", "_")
+                    if cand_alias.is_dir():
+                        base = ModelResolver.inspect(cand_alias)
+        except Exception:
+            pass
+
+        try:
+            if self.ctx and getattr(self.ctx, "max_tokens", 0):
+                base = ModelResolver.merge_server_metadata(base, n_ctx=self.ctx.max_tokens)
+        except Exception:
+            pass
+
+        cache[model] = base
+        return base
+
     async def get_api_payload(self, messages, fresh_ctx, interactive=False):
         # 1. Deepcopy so we don't pollute internal_msgs permanently
         messages = copy.deepcopy(messages)
 
+        def _safe_format(text, ctx_data):
+            def _repl(m):
+                k = m.group(1)
+                return str(ctx_data[k]) if k in ctx_data else m.group(0)
+            return re.sub(r"\{([a-zA-Z0-9_.-]+)\}", _repl, str(text))
+
         def _apply_templates(target, ctx_data):
-            class SafeDict(dict):
-                def __missing__(self, key):
-                    return "{" + key + "}"
-            safe = SafeDict(ctx_data)
             if isinstance(target, dict):
                 return {k: (_apply_templates(v, ctx_data) if isinstance(v, (dict, list)) else
-                            str(v).format_map(safe) if isinstance(v, str) else v)
+                            _safe_format(v, ctx_data) if isinstance(v, str) else v)
                         for k, v in target.items()}
             elif isinstance(target, list):
                 return [_apply_templates(i, ctx_data) for i in target]
@@ -189,28 +290,14 @@ class Agent:
         if self.state_name not in self.states and self.state_name not in self.dynamic_states:
             tools_whitelist = ["set_state"]
             state_prompt = "You are currently uninitialized (state: 'none')."
-            temperature = 0.1
-            reasoning_budget = 0
+            templated_state = {"reasoning": "none"}
         else:
-            # Check dynamic states first
-            if self.state_name in self.dynamic_states:
-                templated_state = _apply_templates(self.dynamic_states[self.state_name], fresh_ctx)
-                state_tools = templated_state.get("allowed_tools", [])
-                agent_whitelist = self.profile.get("tools", [])
-                # Intersect state tools and agent profile tools
-                tools_whitelist = [t for t in state_tools if t in agent_whitelist]
-                state_prompt = templated_state.get("system_prompt", "")
-                temperature = templated_state.get("temperature", 0.1)
-                reasoning_budget = templated_state.get("reasoning_budget", 0)
-            else:
-                templated_state = _apply_templates(self.states[self.state_name], fresh_ctx)
-                state_tools = templated_state.get("allowed_tools", [])
-                agent_whitelist = self.profile.get("tools", [])
-                # Intersect state tools and agent profile tools
-                tools_whitelist = [t for t in state_tools if t in agent_whitelist]
-                state_prompt = templated_state.get("system_prompt", "")
-                temperature = templated_state.get("temperature", 0.1)
-                reasoning_budget = templated_state.get("reasoning_budget", 0)
+            raw_state = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name, {})
+            templated_state = _apply_templates(raw_state, fresh_ctx)
+            state_tools = templated_state.get("allowed_tools", [])
+            agent_whitelist = self.profile.get("tools", [])
+            tools_whitelist = [t for t in state_tools if t in agent_whitelist]
+            state_prompt = templated_state.get("system_prompt", "")
 
         # Inject instructions into the system message dynamically
         system_msg_index = next((i for i, m in enumerate(messages) if m["role"] == "system"), None)
@@ -219,11 +306,8 @@ class Agent:
             raw_content = messages[system_msg_index]["content"]
             clean_base_raw = raw_content.split("### STATE ARCHITECTURE")[0].strip()
 
-            # 3. Format map safely on the clean template
-            class SafeDict(dict):
-                def __missing__(self, key):
-                    return '{' + key + '}'
-            clean_base = clean_base_raw.format_map(SafeDict(fresh_ctx))
+            # 3. Format safely on the clean template
+            clean_base = _safe_format(clean_base_raw, fresh_ctx)
 
             # ONLY inject the tool glossary if interactive mode is ON
             if interactive:
@@ -277,17 +361,50 @@ class Agent:
                         schema["function"]["description"] = f"Change compute state. Available states: {', '.join(available_states)}"
                         schema["function"]["parameters"]["properties"]["state"]["enum"] = available_states
 
+                    # DYNAMIC OVERRIDE: Defang hypnotic trap by injecting total agent profile tools & model reasoning options
+                    if name == "create_state":
+                        agent_tools = list(self.profile.get("tools", []))
+                        props = schema["function"]["parameters"]["properties"]
+                        props["allowed_tools"]["items"]["enum"] = agent_tools
+                        props["allowed_tools"]["description"] = (
+                            f"Must be a subset of your agent's total profile toolkit: {', '.join(agent_tools)}. "
+                            "Include 'set_state' to allow transitions out of this state."
+                        )
+                        model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
+                        profile = ModelResolver.get_profile(model_name)
+                        props["reasoning"]["enum"] = profile.get("options", {}).get("reasoning", ["none", "low", "medium", "high"])
+
                     tools.append(schema)
 
         # Inject IDs inline into messages (for gc tool)
         messages = self._inject_ids_inline(messages)
 
-        # Assemble the payload cleanly without injecting empty fields
-        payload = {
-            "messages": messages,
-            "temperature": temperature,
-            "reasoning_budget": reasoning_budget,
-        }
+        # Turn the state's cognitive intent ("reasoning": none|low|medium|high) into a
+        # driver-agnostic GenerationSpec. The matched model profile is the sole authority
+        # for sampling (temperature, top_p, presence_penalty) and template kwargs; no
+        # per-state sampling value is passed to resolve(). Drivers serialize the spec in
+        # their own dialect, so no raw budget/intent key ever reaches an engine.
+        reasoning_intent = templated_state.get("reasoning", "none")
+        model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
+        spec = ModelResolver.resolve(
+            model_target=model_name,
+            reasoning_intent=reasoning_intent,
+            remaining_tokens=(self.ctx.get_token_budget() if getattr(self.ctx, "get_token_budget", None) else 2048),
+            safety_buffer=0,
+            model_meta=self._resolve_model_meta(),
+        )
+
+        driver = getattr(self.ctx, "driver", None)
+        if driver is not None:
+            payload = driver.format_completion_payload(messages, spec)
+        else:
+            payload = {
+                "messages": messages,
+                "model": model_name,
+                "temperature": spec.temperature,
+                "top_p": spec.top_p,
+                "max_tokens": spec.max_tokens,
+            }
 
         if tools:
             payload["tools"] = tools
@@ -334,3 +451,4 @@ class Agent:
     def get_all_states(self) -> dict:
         """Return all states (static + dynamic) for serialization."""
         return {**self.states, **self.dynamic_states}
+
