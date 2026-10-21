@@ -5,8 +5,10 @@ import time
 import copy
 import asyncio
 import subprocess
+from typing import Any, Dict, Tuple
 from .core.registry import TOOL_REGISTRY
 from .core.models import ModelResolver
+from .core.validation import validate_context_providers, safe_merge_mappings
 
 # --- gc ID-hallucination scrub (whitelist form; gate mirrored at call sites) ---
 _ID_BRACKETED = re.compile(r"\[(?P<tok>(?:usr|ast|msg)_[0-9a-f]{6}|sys)\] ?")
@@ -93,18 +95,20 @@ class Agent:
 
         dynamic_state_cfg = self.dynamic_states.get(self.state_name, {})
 
-        # Provider tables may be absent OR present-but-not-a-mapping (an LLM-authored
-        # dynamic state can carry context_providers: ""). `{**x}` raises on any
-        # non-mapping, so coerce every source: one malformed blob must not throw out
-        # of the turn-loop for the whole session.
-        def _as_mapping(value):
-            return value if isinstance(value, dict) else {}
+        # Validate and normalize context_providers using shared utility
+        # This prevents TypeError: 'str' object is not a mapping when {**x} is used
+        validated_dynamic_providers, _ = validate_context_providers(
+            dynamic_state_cfg.get("context_providers")
+        )
 
-        all_providers = {
-            **_as_mapping(self._raw_commands),
-            **_as_mapping(self._state_commands.get(self.state_name, {})),
-            **_as_mapping(dynamic_state_cfg.get("context_providers"))
-        }
+        # Provider tables may be absent OR present-but-not-a-mapping (an LLM-authored
+        # dynamic state can carry context_providers: ""). Use safe_merge_mappings
+        # which coerces any non-mapping to {} before merging.
+        all_providers = safe_merge_mappings(
+            self._raw_commands,
+            self._state_commands.get(self.state_name, {}),
+            validated_dynamic_providers
+        )
 
         async def resolve_one(key, cfg):
             # Default to 'shell' if not specified for backward compatibility
@@ -447,3 +451,4 @@ class Agent:
     def get_all_states(self) -> dict:
         """Return all states (static + dynamic) for serialization."""
         return {**self.states, **self.dynamic_states}
+

@@ -709,9 +709,10 @@ async def main():
         # Pass internal_msgs directly — agent handles ID injection inline
         payload = await agent.get_api_payload(internal_msgs, fresh_ctx, interactive=args.interactive)
 
-        # Inject the active session model into the payload
-        if ctx.config.get("model"):
-            payload["model"] = ctx.config["model"]
+        # Inject the active session model into the payload via driver
+        model = ctx.config.get("model")
+        if model:
+            payload["model"] = ctx.driver.format_model_name(model) if hasattr(ctx, "driver") and ctx.driver else model
 
         with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...", style="cyan"), transient=True) as live:
             # --- API EXECUTION WITH RETRY ON WARMUP ---

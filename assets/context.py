@@ -194,7 +194,8 @@ class AskContext:
                 try:
                     self.config["api_key"] = Fernet(fernet_key).decrypt(enc_key.encode()).decode()
                 except Exception:
-                    self.config["api_key"] = ""
+                    # Fall back to using the key directly if it wasn't Fernet-encrypted
+                    self.config["api_key"] = enc_key
             else:
                 self.config["api_key"] = ""
         else:

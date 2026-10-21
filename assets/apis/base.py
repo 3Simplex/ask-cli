@@ -11,6 +11,10 @@ class BaseApiDriver(ABC):
         self.config = config
         self.ctx = ctx
 
+    def format_model_name(self, model_name: str) -> str:
+        """Format or normalize the model identifier for wire requests."""
+        return model_name
+
     @abstractmethod
     async def is_running(self) -> bool:
         """Check if the backend daemon/endpoint is running and reachable."""
