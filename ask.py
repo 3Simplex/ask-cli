@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, json, argparse, glob, asyncio, requests, subprocess, pkgutil, importlib, uuid
+import os, sys, json, argparse, glob, asyncio, requests, subprocess, pkgutil, importlib, uuid, re
 from pathlib import Path
 from datetime import datetime
 
@@ -12,6 +12,8 @@ from rich.markdown import Markdown
 from assets.context import AskContext
 from assets.core import defaults
 from assets.agent import Agent, scrub_hallucinated_ids
+from assets.core.journal import EventJournal
+from assets.core.blocks import parse_content_blocks, asdict, ContentBlock
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
 
 def _load_api_modules():
@@ -109,6 +111,11 @@ console = Console()
 async def _run_tool(tc, ctx, agent, internal_msgs):
     name = tc['function']['name']
     console.print(f"[dim]  → Running: {name}...[/dim]")
+    journal = getattr(ctx, "journal", None)
+    if journal:
+        journal.record("TOOL_DISPATCH", {
+            "call_id": tc.get("id"), "tool": name, "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
+        })
     try:
         tc_args = json.loads(tc['function']['arguments'])
     except:
@@ -123,7 +130,24 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
             res = await TOOL_REGISTRY[name]["handler"](ctx, agent, tc_args, internal_msgs)
     except Exception as e:
         res = f"Tool Execution Error: {str(e)}"
-    return {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": str(res)}
+
+    # Support scoped tool outputs: {"content": "...", "scope": {"states": ["review"]}}
+    tool_blocks = None
+    if isinstance(res, dict) and "content" in res and "scope" in res:
+        content_str = str(res["content"])
+        target_states = res["scope"].get("states")
+        tool_blocks = [asdict(ContentBlock(type="tool_result", content=content_str, states=target_states))]
+    else:
+        content_str = str(res)
+
+    if journal:
+        journal.record("TOOL_RESULT", {
+            "call_id": tc.get("id"), "tool": name, "result_chars": len(content_str), "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
+        })
+    ret_msg = {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": content_str}
+    if tool_blocks:
+        ret_msg["blocks"] = tool_blocks
+    return ret_msg
 
 
 def _resolve_assets_dir():
@@ -607,6 +631,14 @@ async def main():
         safe_q = "".join([c if c.isalnum() else "_" for c in (user_query[:30] if user_query else "session")]) or "session"
         latest_file = str(ctx.threads_dir / f"{datetime.now().strftime('%Y%m%d_%H%M%S')}_{safe_q}.json")
 
+    # Safely initialize journal after latest_file is guaranteed to be resolved
+    try:
+        journal_path = Path(latest_file).with_suffix(".jsonl")
+        ctx.journal = EventJournal(journal_path)
+        ctx.journal.record("SESSION_INIT", {"session_file": latest_file, "agent": agent.name})
+    except Exception:
+        ctx.journal = None
+
     internal_msgs = []
     if os.path.exists(latest_file):
         try:
@@ -619,6 +651,8 @@ async def main():
                     if "state" in loaded:
                         if "dynamic_states" in loaded:
                             agent.dynamic_states = loaded["dynamic_states"]
+                        if "tombstoned_states" in loaded:
+                            agent.tombstoned_states = loaded["tombstoned_states"]
                         if loaded["state"] in agent.states or loaded["state"] in agent.dynamic_states or loaded["state"] == "none":
                             agent.state_name = loaded["state"]
                         else:
@@ -629,7 +663,7 @@ async def main():
                         ctx.current_tokens = loaded["tokens"]
                     internal_msgs = loaded.get("messages", [])
                     if internal_msgs and agent.gc_active():
-                        live_ids = {m.get("id") for m in internal_msgs}
+                        live_ids = {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")}
                         for m in internal_msgs:
                             if m.get("role") in ("assistant", "user") and m.get("content"):
                                 m["content"] = scrub_hallucinated_ids(m["content"], live_ids)
@@ -642,6 +676,12 @@ async def main():
     if user_query:
         # NOTE: Removed automatic state setting! Let the AI manage it.
         internal_msgs.append({"id": gen_id("usr"), "role": "user", "content": user_query, "gc": False})
+        journal = getattr(ctx, "journal", None)
+        if journal:
+            journal.record("USER_PROMPT", {
+                "query_chars": len(user_query),
+                "preview": user_query[:200]
+            })
 
     # Resolve provider and model (detects hot loaded models or guides selection)
     await ctx.resolve_provider_and_model(has_explicit_provider=bool(args.api_provider))
@@ -684,7 +724,7 @@ async def main():
 
     with open(latest_file, 'w') as f:
         # Save the model to the thread state
-        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states }, f)
+        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}) }, f, indent=2)
 
     turn_count = 0
 
@@ -767,17 +807,27 @@ async def main():
 
         raw_content = response_msg.get('content') or ""
         if agent.gc_active():
-            raw_content = scrub_hallucinated_ids(raw_content, {m.get("id") for m in internal_msgs})
-        ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": raw_content, "gc": False}
+            raw_content = scrub_hallucinated_ids(raw_content, {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")})
+        blocks = parse_content_blocks(raw_content, agent.state_name)
+        ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": raw_content, "blocks": blocks, "origin_state": agent.state_name, "gc": False}
         if "tool_calls" in response_msg:
             ast_msg["tool_calls"] = response_msg["tool_calls"]
+
+        journal = getattr(ctx, "journal", None)
+        if journal:
+            journal.record("ASSISTANT_REPLY", {
+                "id": ast_msg["id"], "state": agent.state_name, "tool_calls_count": len(response_msg.get("tool_calls", [])), "turn": getattr(agent, "_turn_count", 0)
+            })
 
         # 1. APPEND THE MESSAGE TO THE THREAD
         internal_msgs.append(ast_msg)
 
         # 2. PRINT TEXT TO CONSOLE
         if ast_msg["content"]:
-            console.print(Markdown(ast_msg["content"]))
+            # Strip private scratch tags from terminal markdown output
+            clean_display = re.sub(r"<scratch>.*?</scratch>", "", ast_msg["content"], flags=re.DOTALL).strip()
+            if clean_display:
+                console.print(Markdown(clean_display))
 
         # 3. HANDLE TOOLS
         if "tool_calls" in response_msg:
@@ -789,19 +839,16 @@ async def main():
                 results.append(await _run_tool(tc, ctx, agent, internal_msgs))
             internal_msgs.extend(results)
 
-            # Filter out gc'd messages so they never appear again
-            internal_msgs[:] = [m for m in internal_msgs if not m.get("gc")]
-
             # Persist state alongside messages
             with open(latest_file, 'w') as f:
-                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states }, f)
+                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}) }, f, indent=2)
 
             console.print("[bold green]✅ Tools completed.[/bold green]\n")
             continue
 
         # 4. IF NO TOOLS, SAVE FINAL STATE AND BREAK
         with open(latest_file, 'w') as f:
-            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states }, f)
+            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}) }, f, indent=2)
         break
 
 if __name__ == "__main__":

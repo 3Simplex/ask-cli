@@ -83,6 +83,7 @@ ask ──chat──────▶ inference  :8000/v1  (ft serve: the model it
 | Driver | Purpose |
 | --- | --- |
 | freetoken-router | Driver for FreeToken inference daemon |
+| gemini | Driver for Google Gemini API via OpenAI compatibility layer |
 | llama-cpp | Driver for Llama.cpp multi-model router daemon and llama-server |
 | openai-compatible | Generic driver for OpenAI-compatible REST APIs |
 <!-- END GENERATED -->

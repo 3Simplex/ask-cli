@@ -9,6 +9,7 @@ from typing import Any, Dict, Tuple
 from .core.registry import TOOL_REGISTRY
 from .core.models import ModelResolver
 from .core.validation import validate_context_providers, safe_merge_mappings
+from .core.blocks import project_blocks_for_state
 
 # --- gc ID-hallucination scrub (whitelist form; gate mirrored at call sites) ---
 _ID_BRACKETED = re.compile(r"\[(?P<tok>(?:usr|ast|msg)_[0-9a-f]{6}|sys)\] ?")
@@ -223,6 +224,7 @@ class Agent:
 
         # Dynamic states: created at runtime by the agent
         self.dynamic_states = {}
+        self.tombstoned_states = {}
 
     def _resolve_model_meta(self) -> dict:
         """Best-effort model capability map (cached, offline-safe, no hot-path I/O).
@@ -270,6 +272,54 @@ class Agent:
     async def get_api_payload(self, messages, fresh_ctx, interactive=False):
         # 1. Deepcopy so we don't pollute internal_msgs permanently
         messages = copy.deepcopy(messages)
+
+        # Filter tombstoned/gc messages
+        active_msgs = [m for m in messages if not m.get("gc") and not m.get("tombstone")]
+
+        # Bidirectional Tool-Call Pairing Invariant (Prevents OpenAI 400 Bad Request)
+        live_parent_call_ids = {
+            tc.get("id") for m in active_msgs
+            if m.get("role") == "assistant" and "tool_calls" in m
+            for tc in m.get("tool_calls", []) if tc.get("id")
+        }
+        live_tool_resp_ids = {
+            m.get("tool_call_id") for m in active_msgs
+            if m.get("role") == "tool" and m.get("tool_call_id")
+        }
+        valid_call_ids = live_parent_call_ids & live_tool_resp_ids
+
+        paired_msgs = []
+        for m in active_msgs:
+            role = m.get("role")
+            if role == "assistant" and "tool_calls" in m:
+                valid_calls = [tc for tc in m["tool_calls"] if tc.get("id") in valid_call_ids]
+                if valid_calls:
+                    m["tool_calls"] = valid_calls
+                    paired_msgs.append(m)
+                elif m.get("content"):
+                    m.pop("tool_calls", None)
+                    paired_msgs.append(m)
+                # Drop assistant message if it has no content and all tool calls were orphaned
+            elif role == "tool":
+                if m.get("tool_call_id") in valid_call_ids:
+                    paired_msgs.append(m)
+            else:
+                paired_msgs.append(m)
+
+        messages = paired_msgs
+
+        # Dynamic Block Projection: Filter blocks based on active state & TTL
+        projected = []
+        for m in messages:
+            if "blocks" in m and isinstance(m["blocks"], list):
+                is_tool = (m.get("role") == "tool")
+                visible_text = project_blocks_for_state(m["blocks"], self.state_name, is_tool_msg=is_tool)
+                if not visible_text and not m.get("tool_calls") and not is_tool:
+                    continue
+                m["content"] = visible_text
+            projected.append(m)
+
+        messages = projected
 
         def _safe_format(text, ctx_data):
             def _repl(m):
@@ -337,6 +387,7 @@ class Agent:
                 instructions = (f"\n\n### STATE ARCHITECTURE & CAPABILITIES ###\n"
                                 f"You operate using distinct compute states. You must use the 'set_state' tool to switch between them to access different tools.\n"
                                 f"{state_directory_str}\n\n"
+                                f"### STATE-SCOPED CONTENT ###\n- `<scratch>...</scratch>`: Ephemeral working memory. Enclosing content within these tags becomes hidden from output to the user and only visible to you within the current state.\n- Deferred Tool Results: Tool outputs showing `[Output deferred to state: <states>]` are masked outside listed states to preserve context.\n\n"
                                 f"### TOOL GLOSSARY ###\n"
                                 f"{tool_glossary_str}\n\n"
                                 f"[CURRENT COMPUTE STATE: {self.state_name.upper()}]\n"
@@ -413,6 +464,9 @@ class Agent:
         return payload
 
     async def transition_to(self, new_state: str, internal_msgs=None) -> tuple[bool, str]:
+        journal = getattr(self.ctx, "journal", None)
+        current_turn = getattr(self, "_turn_count", 0)
+
         # Check dynamic states first
         if new_state in self.dynamic_states:
             state_cfg = self.dynamic_states[new_state]
@@ -424,10 +478,17 @@ class Agent:
                 for eval_name in evaluators:
                     result = await dispatch_evaluator(self.ctx, eval_name, {"state": new_state}, self, internal_msgs)
                     if not result.passed:
+                        if journal:
+                            journal.record("STATE_TRANSITION_BLOCKED", {
+                                "from": self.state_name, "to": new_state, "evaluator": eval_name, "reason": result.reasoning, "turn": current_turn
+                            })
                         return False, f"Blocked by {eval_name}: {result.reasoning}"
 
+            old_state = self.state_name
             self._last_state = self.state_name
             self.state_name = new_state
+            if journal:
+                journal.record("STATE_TRANSITION", {"from": old_state, "to": new_state, "type": "dynamic", "turn": current_turn})
             return True, "OK"
 
         # Check static states
@@ -440,10 +501,17 @@ class Agent:
                 for eval_name in evaluators:
                     result = await dispatch_evaluator(self.ctx, eval_name, {"state": new_state}, self, internal_msgs)
                     if not result.passed:
+                        if journal:
+                            journal.record("STATE_TRANSITION_BLOCKED", {
+                                "from": self.state_name, "to": new_state, "evaluator": eval_name, "reason": result.reasoning, "turn": current_turn
+                            })
                         return False, f"Blocked by {eval_name}: {result.reasoning}"
 
+            old_state = self.state_name
             self._last_state = self.state_name
             self.state_name = new_state
+            if journal:
+                journal.record("STATE_TRANSITION", {"from": old_state, "to": new_state, "type": "static", "turn": current_turn})
             return True, "OK"
 
         return False, f"Invalid state '{new_state}'. Valid states: {', '.join(self.states.keys())} + dynamic states."

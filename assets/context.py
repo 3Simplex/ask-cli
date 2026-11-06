@@ -127,10 +127,11 @@ class AskContext:
 
     async def measure_tokens(self, messages: list) -> int:
         """Proactively measure tokens using driver or fallback heuristic."""
+        active_messages = [m for m in messages if not m.get("gc") and not m.get("tombstone")]
         model = self.config.get("model", "")
         if hasattr(self, 'driver'):
             try:
-                tokens = await self.driver.measure_tokens(model, messages)
+                tokens = await self.driver.measure_tokens(model, active_messages)
                 if tokens > 0:
                     self.current_tokens = tokens
                     return self.current_tokens
@@ -138,7 +139,7 @@ class AskContext:
                 pass
 
         # Fallback character estimation if driver returns 0
-        total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+        total_chars = sum(len(str(m.get("content", ""))) for m in active_messages)
         self.current_tokens = int(total_chars / 3.5)
         return self.current_tokens
 
