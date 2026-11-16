@@ -172,6 +172,20 @@ def extract_api_drivers():
     return sorted(rows)
 
 
+def extract_extensions():
+    rows = []
+    for path in _iter_files("assets/extensions"):
+        tree = _parse(path)
+        if tree is None:
+            continue
+        for cls in _walk_defs(tree):
+            call = _decorator_call(cls, "ask_extension")
+            if not call:
+                continue
+            rows.append((_text(_kw(call, "name")), _text(_kw(call, "description"))))
+    return sorted(rows)
+
+
 SYNOPSIS_RE = re.compile(r"^\s*ask\s+-ap\s+<provider>\s+(-[a-z]+)\s+(.*)$", re.S)
 
 
@@ -275,6 +289,7 @@ def build_sections():
         "config-keys":    ("config.md",       ("Key", "Default"), extract_config_keys()),
         "agents":         ("agents.md",       ("Agent", "States", "Tools"), agents_rows),
         "states":         ("agents.md",       ("Agent", "State"), states_rows),
+        "extensions":     ("extensions.md",   ("Extension", "Purpose"), extract_extensions()),
     }
 
 

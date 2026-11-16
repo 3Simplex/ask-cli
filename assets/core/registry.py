@@ -7,6 +7,7 @@ TOOL_REGISTRY = {}
 EVAL_REGISTRY = {}
 HOOK_REGISTRY = {}
 API_REGISTRY = {}
+EXTENSION_REGISTRY = {}
 
 # --- DATA MODELS ---
 @dataclass
@@ -76,6 +77,17 @@ def ask_api(name: str, description: str = ""):
         API_REGISTRY[name] = {
             "driver_class": cls,
             "description": description
+        }
+        return cls
+    return decorator
+
+
+def ask_extension(name: str, description: str = ""):
+    """Decorator to register an optional agent/tool extension class."""
+    def decorator(cls):
+        EXTENSION_REGISTRY[name] = {
+            "extension_class": cls,
+            "description": description,
         }
         return cls
     return decorator

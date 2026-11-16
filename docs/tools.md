@@ -38,7 +38,7 @@ the `@ask_tool` decorator. To add a tool, simply drop the file in
 | delete_state | Delete a dynamic state created at runtime. | name |
 | gc | Internal context management: Remove messages by ID to free up your LLM context window. Do NOT use this for Linux system garbage collection. | ids |
 | read | Read the content of a local file or a web page. | target |
-| run | Execute a Linux command. | command |
+| run | Execute a shell command. | command |
 | search | Search DuckDuckGo. | query |
 | set_state | Change your compute state to access different tools or operational modes. Available states include both predefined and dynamically created states. | state |
 <!-- END GENERATED -->

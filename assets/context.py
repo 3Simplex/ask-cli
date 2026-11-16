@@ -125,9 +125,21 @@ class AskContext:
         except Exception as e:
             console.print(f"[dim yellow]⚠ Could not detect context limit: {e}[/dim yellow]")
 
-    async def measure_tokens(self, messages: list) -> int:
+    async def measure_tokens(self, messages: list, state_name: str = None) -> int:
         """Proactively measure tokens using driver or fallback heuristic."""
         active_messages = [m for m in messages if not m.get("gc") and not m.get("tombstone")]
+        if state_name is not None:
+            from assets.core.blocks import project_blocks_for_state
+            projected = []
+            for m in active_messages:
+                if "blocks" in m and isinstance(m["blocks"], list):
+                    is_tool = (m.get("role") == "tool")
+                    visible_text = project_blocks_for_state(m["blocks"], state_name, is_tool_msg=is_tool)
+                    if not visible_text and not m.get("tool_calls") and not is_tool:
+                        continue
+                    m = {**m, "content": visible_text}
+                projected.append(m)
+            active_messages = projected
         model = self.config.get("model", "")
         if hasattr(self, 'driver'):
             try:

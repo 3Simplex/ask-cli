@@ -5,7 +5,7 @@ wrong type (e.g. context_providers: "" instead of {}). Downstream code uses
 {**x} merging which raises TypeError on any non-mapping. Centralizing the
 coercion + clear error reporting keeps every boundary consistent.
 """
-from typing import Any, Dict, Tuple
+from typing import Any, Dict, Optional, Tuple
 
 
 def validate_context_providers(value: Any, source: str = "context_providers") -> Tuple[Dict, str]:
@@ -45,3 +45,31 @@ def safe_merge_mappings(*mappings: Any) -> Dict:
         if isinstance(m, dict):
             result.update(m)
     return result
+
+
+def normalize_extensions(value: Any) -> Dict[str, Optional[Dict[str, Any]]]:
+    """Normalize an agent or state 'extensions' declaration into {name: cfg_or_None}.
+
+    Supports:
+    - None -> {}
+    - list of extension names (e.g. ["scratch"]) -> {"scratch": {}}
+    - dict of name -> config dict | True | False | None
+      (False or None explicitly disables an inherited extension in a state)
+    """
+    if value is None:
+        return {}
+    if isinstance(value, list):
+        return {item: {} for item in value if isinstance(item, str) and item}
+    if isinstance(value, dict):
+        out: Dict[str, Optional[Dict[str, Any]]] = {}
+        for k, v in value.items():
+            if not isinstance(k, str) or not k:
+                continue
+            if v is False or v is None:
+                out[k] = None
+            elif isinstance(v, dict):
+                out[k] = dict(v)
+            elif v is True:
+                out[k] = {}
+        return out
+    return {}

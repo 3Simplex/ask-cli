@@ -39,5 +39,14 @@
     "create_state",
     "delete_state",
     "gc"
-  ]
+  ],
+  "extensions": {
+    "scratch": {},
+    "scope_to_states": {
+      "tools": ["run", "read", "search", "gc", "create_state","delete_state", "set_state"]
+    },
+    "ttl": {
+      "tools": ["run", "read", "search", "gc", "create_state","delete_state", "set_state"]
+    }
+  }
 }

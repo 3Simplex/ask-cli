@@ -41,8 +41,20 @@ async def dispatch_evaluator(ctx, evaluator_name: str, input_data: dict, agent=N
         # 2. History Injection (If Stateful)
         eval_msgs = None
         if stateful and internal_msgs:
+            from assets.core.blocks import project_blocks_for_state
+            active_state = getattr(agent, "state_name", None) or ""
+            live_msgs = [m for m in internal_msgs if not m.get("gc") and not m.get("tombstone")]
+            projected_msgs = []
+            for m in live_msgs:
+                if "blocks" in m and isinstance(m["blocks"], list):
+                    is_tool = (m.get("role") == "tool")
+                    visible_text = project_blocks_for_state(m["blocks"], active_state, is_tool_msg=is_tool)
+                    if not visible_text and not m.get("tool_calls") and not is_tool:
+                        continue
+                    m = {**m, "content": visible_text}
+                projected_msgs.append(m)
             # Pass only the recent window to prevent context limits
-            eval_msgs = internal_msgs[-history_window:]
+            eval_msgs = projected_msgs[-history_window:]
 
         # 3. Execute the Evaluator Plugin Handler
         config["evaluator_name"] = evaluator_name

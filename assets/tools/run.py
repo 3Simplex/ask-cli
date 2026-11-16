@@ -18,11 +18,6 @@ console = Console()
         "command": {
             "type": "string",
             "description": "The shell command to execute."
-        },
-        "scope_to_states": {
-            "type": "array",
-            "items": {"type": "string"},
-            "description": "Optional list of states where this output should be visible. If omitted, output is visible across all states."
         }
     }
 )
@@ -85,15 +80,6 @@ async def run_handler(ctx, agent, args, internal_msgs=None):
             if ans.lower() != 'y':
                 return "User aborted due to truncation."
             return output[:max_chars] + "\n[TRUNCATED: LOW CONTEXT BUDGET]"
-        target_states = args.get("scope_to_states")
-        if target_states and isinstance(target_states, list):
-            return {
-                "content": output,
-                "scope": {
-                    "states": target_states
-                }
-            }
-
         return output
     except Exception as e:
         return f"Command failed: {str(e)}"

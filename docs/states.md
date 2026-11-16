@@ -1,6 +1,6 @@
 ---
 when_to_read: "Defining states, transitions, or gating a transition with an evaluator."
-related: ["agents.md", "evaluators.md"]
+related: ["agents.md", "evaluators.md", "extensions.md"]
 ---
 # States
 
@@ -49,3 +49,4 @@ state definition works across every backend.
   and should not be relied upon.
 - `context_providers`: optional per-state context (see `docs/context-providers.md`)
 - `evaluators`: optional list gating entry into this state (see `docs/evaluators.md`)
+- `extensions`: optional per-state extension overrides or opt-outs (e.g., `{"scratch": false}`; see `docs/extensions.md`)

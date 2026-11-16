@@ -1,5 +1,8 @@
 { pkgs ? import <nixpkgs> {} }:
 
+let
+  pythonEnv = pkgs.python3.withPackages (ps: with ps; [ requests rich cryptography ]);
+in
 pkgs.stdenv.mkDerivation {
   name = "ask-cli-3.0";
   src = ./.;
@@ -7,8 +10,18 @@ pkgs.stdenv.mkDerivation {
   nativeBuildInputs = [ pkgs.makeWrapper ];
 
   buildInputs = [
-    (pkgs.python3.withPackages (ps: with ps; [ requests rich cryptography ]))
+    pythonEnv
   ];
+
+  doCheck = true;
+  checkPhase = ''
+    runHook preCheck
+    export HOME="$TMPDIR"
+    unset ASK_ASSETS_DIR
+    PYTHONPATH="$PWD" ${pythonEnv}/bin/python3 -m unittest discover -s tests -p 'test_*.py'
+    ${pythonEnv}/bin/python3 generate_docs.py --check
+    runHook postCheck
+  '';
 
   installPhase = ''
     # 1. Setup standard directories

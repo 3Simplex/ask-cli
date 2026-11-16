@@ -1,7 +1,7 @@
 import unittest
 import asyncio
 from assets.agent import Agent
-from assets.core.blocks import parse_content_blocks
+from assets.extensions.scratch import parse_scratch_blocks
 
 class _StubCtx:
     def __init__(self):
@@ -21,7 +21,7 @@ class ScratchTtlGate(unittest.TestCase):
         agent.ctx = _StubCtx()
 
         raw = "<scratch>Pondering steps</scratch>Here is the plan."
-        blocks = parse_content_blocks(raw, current_state="planning")
+        blocks = parse_scratch_blocks(raw, current_state="planning")
         msgs = [{"id": "ast_1", "role": "assistant", "content": raw, "blocks": blocks}]
 
         # 1. In planning state -> Scratch is visible

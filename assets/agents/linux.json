@@ -35,5 +35,14 @@
     "read",
     "gc",
     "set_state"
-  ]
+  ],
+  "extensions": {
+    "scratch": {},
+    "scope_to_states": {
+      "tools": ["run", "read", "search"]
+    },
+    "ttl": {
+      "tools": ["run", "read", "search"]
+    }
+  }
 }

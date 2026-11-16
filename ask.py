@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-import os, sys, json, argparse, glob, asyncio, requests, subprocess, pkgutil, importlib, uuid, re
+import os, sys, json, argparse, glob, asyncio, requests, subprocess, pkgutil, importlib, uuid
 from pathlib import Path
 from datetime import datetime
 
@@ -12,8 +12,8 @@ from rich.markdown import Markdown
 from assets.context import AskContext
 from assets.core import defaults
 from assets.agent import Agent, scrub_hallucinated_ids
+from assets.core.blocks import tick_turn_blocks
 from assets.core.journal import EventJournal
-from assets.core.blocks import parse_content_blocks, asdict, ContentBlock
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
 
 def _load_api_modules():
@@ -99,11 +99,34 @@ def _load_hook_modules():
             console = Console()
             console.print(f"[dim]⚠ Failed to load hook {module_name}: {e}[/dim]")
 
+def _load_extension_modules():
+    """Auto-discover and import all extension modules from assets/extensions/"""
+    if path := os.environ.get('ASK_ASSETS_DIR'):
+        ext_dir = Path(path) / "extensions"
+    else:
+        ext_dir = Path(__file__).parent / "assets" / "extensions"
+        if not ext_dir.is_dir():
+            ext_dir = Path(__file__).parent.parent / "share" / "ask" / "assets" / "extensions"
+
+    if not ext_dir.is_dir():
+        return
+
+    for _, module_name, _ in pkgutil.walk_packages([str(ext_dir)], prefix="assets.extensions."):
+        leaf = module_name.rsplit(".", 1)[-1]
+        if leaf.startswith("_") or leaf == "base":
+            continue
+        try:
+            importlib.import_module(module_name)
+        except Exception as e:
+            console = Console()
+            console.print(f"[dim]⚠ Failed to load extension {module_name}: {e}[/dim]")
+
 # Initialize all plugins
 _load_api_modules()
 _load_tool_modules()
 _load_evaluator_modules()
 _load_hook_modules()
+_load_extension_modules()
 
 console = Console()
 
@@ -122,31 +145,46 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
         tc_args = {}
     try:
         if name not in TOOL_REGISTRY:
-            res = f"Unknown tool {name}"
+            allowed = [t for t in agent.profile.get("tools", []) if agent.is_tool_allowed(t)]
+            ret_msg = {
+                "role": "tool",
+                "tool_call_id": tc['id'],
+                "name": name,
+                "content": (
+                    f"Unknown tool '{name}': not a callable tool. "
+                    f"Permitted tools in state '{agent.state_name}': {allowed}."
+                ),
+            }
         elif not agent.is_tool_allowed(name):
             console.print(f"[bold red]  ✖ Denied: {name} is not permitted in state '{agent.state_name}'.[/bold red]")
-            res = f"Error: Tool '{name}' is not permitted in active state '{agent.state_name}'."
+            ret_msg = {
+                "role": "tool",
+                "tool_call_id": tc['id'],
+                "name": name,
+                "content": f"Error: Tool '{name}' is not permitted in active state '{agent.state_name}'.",
+            }
         else:
-            res = await TOOL_REGISTRY[name]["handler"](ctx, agent, tc_args, internal_msgs)
+            async def _invoke_tool(current_args):
+                res = await TOOL_REGISTRY[name]["handler"](ctx, agent, current_args, internal_msgs)
+                return {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": str(res)}
+
+            call_next = _invoke_tool
+            extensions = agent.get_active_extensions() if hasattr(agent, "get_active_extensions") else []
+            for ext in reversed(extensions):
+                prev_next = call_next
+                async def _wrapped(current_args, _ext=ext, _next=prev_next):
+                    return await _ext.wrap_tool_call(name, current_args, ctx, agent, internal_msgs, _next)
+                call_next = _wrapped
+
+            ret_msg = await call_next(tc_args)
     except Exception as e:
-        res = f"Tool Execution Error: {str(e)}"
+        ret_msg = {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": f"Tool Execution Error: {str(e)}"}
 
-    # Support scoped tool outputs: {"content": "...", "scope": {"states": ["review"]}}
-    tool_blocks = None
-    if isinstance(res, dict) and "content" in res and "scope" in res:
-        content_str = str(res["content"])
-        target_states = res["scope"].get("states")
-        tool_blocks = [asdict(ContentBlock(type="tool_result", content=content_str, states=target_states))]
-    else:
-        content_str = str(res)
-
+    content_str = str(ret_msg.get("content", ""))
     if journal:
         journal.record("TOOL_RESULT", {
             "call_id": tc.get("id"), "tool": name, "result_chars": len(content_str), "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
         })
-    ret_msg = {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": content_str}
-    if tool_blocks:
-        ret_msg["blocks"] = tool_blocks
     return ret_msg
 
 
@@ -665,8 +703,12 @@ async def main():
                     if internal_msgs and agent.gc_active():
                         live_ids = {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")}
                         for m in internal_msgs:
-                            if m.get("role") in ("assistant", "user") and m.get("content"):
-                                m["content"] = scrub_hallucinated_ids(m["content"], live_ids)
+                            if m.get("role") in ("assistant", "user"):
+                                if m.get("content"):
+                                    m["content"] = scrub_hallucinated_ids(m["content"], live_ids)
+                                for b in m.get("blocks") or []:
+                                    if isinstance(b, dict) and b.get("content"):
+                                        b["content"] = scrub_hallucinated_ids(b["content"], live_ids)
         except: pass
 
     if not internal_msgs:
@@ -742,7 +784,7 @@ async def main():
 
         # Proactively measure tokens before building the system prompt
         if ctx.config.get("model"):
-            await ctx.measure_tokens(internal_msgs)
+            await ctx.measure_tokens(internal_msgs, state_name=agent.state_name)
 
         fresh_ctx = await agent._resolve_context()
 
@@ -808,8 +850,10 @@ async def main():
         raw_content = response_msg.get('content') or ""
         if agent.gc_active():
             raw_content = scrub_hallucinated_ids(raw_content, {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")})
-        blocks = parse_content_blocks(raw_content, agent.state_name)
-        ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": raw_content, "blocks": blocks, "origin_state": agent.state_name, "gc": False}
+        ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": raw_content, "origin_state": agent.state_name, "gc": False}
+        active_extensions = agent.get_active_extensions()
+        for ext in active_extensions:
+            ext.on_assistant_message(ast_msg, agent)
         if "tool_calls" in response_msg:
             ast_msg["tool_calls"] = response_msg["tool_calls"]
 
@@ -821,11 +865,14 @@ async def main():
 
         # 1. APPEND THE MESSAGE TO THE THREAD
         internal_msgs.append(ast_msg)
+        tick_turn_blocks(internal_msgs, agent.state_name)
 
         # 2. PRINT TEXT TO CONSOLE
         if ast_msg["content"]:
-            # Strip private scratch tags from terminal markdown output
-            clean_display = re.sub(r"<scratch>.*?</scratch>", "", ast_msg["content"], flags=re.DOTALL).strip()
+            clean_display = ast_msg["content"]
+            for ext in active_extensions:
+                clean_display = ext.format_display(clean_display, ast_msg, agent)
+            clean_display = clean_display.strip()
             if clean_display:
                 console.print(Markdown(clean_display))
 

@@ -4,6 +4,7 @@ Allows the agent to define task-specific states at runtime with custom
 context_providers, allowed_tools, system_prompt, and cognitive reasoning intent.
 """
 
+from assets.core.blocks import expire_state_blocks
 from assets.core.registry import ask_tool
 from assets.core.validation import validate_context_providers
 
@@ -74,6 +75,9 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
         "reasoning": args.get("reasoning", "none"),
         "description": args.get("description", ""),
     }
+
+    if name in agent.dynamic_states:
+        expire_state_blocks(internal_msgs, name, include_scoped_tools=True)
 
     # Store it in dynamic states
     agent.dynamic_states[name] = state_config

@@ -6,10 +6,11 @@ import copy
 import asyncio
 import subprocess
 from typing import Any, Dict, Tuple
-from .core.registry import TOOL_REGISTRY
+from . import extensions as _extensions  # noqa: F401 - ensure EXTENSION_REGISTRY populated
+from .core.registry import TOOL_REGISTRY, EXTENSION_REGISTRY
 from .core.models import ModelResolver
-from .core.validation import validate_context_providers, safe_merge_mappings
-from .core.blocks import project_blocks_for_state
+from .core.validation import validate_context_providers, safe_merge_mappings, normalize_extensions
+from .core.blocks import project_blocks_for_state, expire_state_blocks
 
 # --- gc ID-hallucination scrub (whitelist form; gate mirrored at call sites) ---
 _ID_BRACKETED = re.compile(r"\[(?P<tok>(?:usr|ast|msg)_[0-9a-f]{6}|sys)\] ?")
@@ -173,6 +174,36 @@ class Agent:
             return tool_name == "set_state"
         active = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name) or {}
         return tool_name in active.get("allowed_tools", []) and tool_name in self.profile.get("tools", [])
+
+    def get_active_extensions(self, state_cfg: Dict[str, Any] = None) -> list:
+        """Resolve active extension instances from agent profile + active state."""
+        profile = getattr(self, "profile", None) or {}
+        if state_cfg is None:
+            states = getattr(self, "states", None) or {}
+            dynamic_states = getattr(self, "dynamic_states", None) or {}
+            state_name = getattr(self, "state_name", "none")
+            state_cfg = dynamic_states.get(state_name) or states.get(state_name) or {}
+
+        merged = {}
+        for ext_name, ext_cfg in normalize_extensions(profile.get("extensions")).items():
+            if ext_cfg is not None:
+                merged[ext_name] = ext_cfg
+
+        state_raw = state_cfg.get("extensions") if isinstance(state_cfg, dict) else None
+        for ext_name, ext_cfg in normalize_extensions(state_raw).items():
+            if ext_cfg is None:
+                merged.pop(ext_name, None)
+            elif ext_name in merged:
+                merged[ext_name] = {**merged[ext_name], **ext_cfg}
+            else:
+                merged[ext_name] = ext_cfg
+
+        instances = []
+        for ext_name, ext_cfg in merged.items():
+            entry = EXTENSION_REGISTRY.get(ext_name)
+            if entry:
+                instances.append(entry["extension_class"](ext_name, ext_cfg))
+        return instances
 
     def _inject_ids_inline(self, messages):
         """Prepend message IDs inline to each message's content when gc is available.
@@ -349,12 +380,21 @@ class Agent:
             tools_whitelist = [t for t in state_tools if t in agent_whitelist]
             state_prompt = templated_state.get("system_prompt", "")
 
+        active_extensions = self.get_active_extensions(templated_state)
+        ext_notes = [
+            note.strip()
+            for ext in active_extensions
+            if (note := ext.prompt_instructions(self, templated_state, tools_whitelist, interactive=interactive))
+            and note.strip()
+        ]
+        ext_section = ("### ACTIVE EXTENSIONS (Syntax & Tool Modifiers — NOT callable tools) ###\n" + "\n".join(ext_notes) + "\n\n") if ext_notes else ""
+
         # Inject instructions into the system message dynamically
         system_msg_index = next((i for i, m in enumerate(messages) if m["role"] == "system"), None)
         if system_msg_index is not None:
             # 2. Strip previous instructions BEFORE format_map to avoid KeyErrors from injected code/JSON
             raw_content = messages[system_msg_index]["content"]
-            clean_base_raw = raw_content.split("### STATE ARCHITECTURE")[0].strip()
+            clean_base_raw = raw_content.split("### STATE ARCHITECTURE")[0].split("### ACTIVE EXTENSIONS")[0].strip()
 
             # 3. Format safely on the clean template
             clean_base = _safe_format(clean_base_raw, fresh_ctx)
@@ -387,7 +427,7 @@ class Agent:
                 instructions = (f"\n\n### STATE ARCHITECTURE & CAPABILITIES ###\n"
                                 f"You operate using distinct compute states. You must use the 'set_state' tool to switch between them to access different tools.\n"
                                 f"{state_directory_str}\n\n"
-                                f"### STATE-SCOPED CONTENT ###\n- `<scratch>...</scratch>`: Ephemeral working memory. Enclosing content within these tags becomes hidden from output to the user and only visible to you within the current state.\n- Deferred Tool Results: Tool outputs showing `[Output deferred to state: <states>]` are masked outside listed states to preserve context.\n\n"
+                                f"{ext_section}"
                                 f"### TOOL GLOSSARY ###\n"
                                 f"{tool_glossary_str}\n\n"
                                 f"[CURRENT COMPUTE STATE: {self.state_name.upper()}]\n"
@@ -397,7 +437,7 @@ class Agent:
                 messages[system_msg_index]["content"] = clean_base + "\n" + instructions
             else:
                 # If non-interactive, leave tools out of the prompt entirely
-                messages[system_msg_index]["content"] = clean_base
+                messages[system_msg_index]["content"] = (clean_base + "\n\n" + ext_section.rstrip()) if ext_section else clean_base
 
         tools = []
         if interactive:
@@ -424,6 +464,9 @@ class Agent:
                         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
                         profile = ModelResolver.get_profile(model_name)
                         props["reasoning"]["enum"] = profile.get("options", {}).get("reasoning", ["none", "low", "medium", "high"])
+
+                    for ext in active_extensions:
+                        schema = ext.transform_tool_schema(name, schema, self, templated_state)
 
                     tools.append(schema)
 
@@ -487,6 +530,8 @@ class Agent:
             old_state = self.state_name
             self._last_state = self.state_name
             self.state_name = new_state
+            if old_state != new_state:
+                expire_state_blocks(internal_msgs, old_state, include_scoped_tools=False)
             if journal:
                 journal.record("STATE_TRANSITION", {"from": old_state, "to": new_state, "type": "dynamic", "turn": current_turn})
             return True, "OK"
@@ -510,6 +555,8 @@ class Agent:
             old_state = self.state_name
             self._last_state = self.state_name
             self.state_name = new_state
+            if old_state != new_state:
+                expire_state_blocks(internal_msgs, old_state, include_scoped_tools=False)
             if journal:
                 journal.record("STATE_TRANSITION", {"from": old_state, "to": new_state, "type": "static", "turn": current_turn})
             return True, "OK"
