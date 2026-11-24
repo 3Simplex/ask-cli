@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 import os, sys, json, argparse, glob, asyncio, requests, subprocess, pkgutil, importlib, uuid
+from dataclasses import asdict
 from pathlib import Path
 from datetime import datetime
 
@@ -12,8 +13,10 @@ from rich.markdown import Markdown
 from assets.context import AskContext
 from assets.core import defaults
 from assets.agent import Agent, scrub_hallucinated_ids
-from assets.core.blocks import tick_turn_blocks
+from assets.core.blocks import ContentBlock, tick_turn_blocks
 from assets.core.journal import EventJournal
+from assets.core.media import build_media_part, content_char_estimate, content_to_text_summary
+from assets.core.models import ModelResolver
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
 
 def _load_api_modules():
@@ -166,6 +169,8 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
         else:
             async def _invoke_tool(current_args):
                 res = await TOOL_REGISTRY[name]["handler"](ctx, agent, current_args, internal_msgs)
+                if isinstance(res, list):
+                    return {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": res}
                 return {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": str(res)}
 
             call_next = _invoke_tool
@@ -177,13 +182,44 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
                 call_next = _wrapped
 
             ret_msg = await call_next(tc_args)
+            ext_ttl = ret_msg.pop("_extension_ttl", None)
+            effective_ttl = (
+                agent.ttl_override(name, extension_ttl=ext_ttl)
+                if hasattr(agent, "ttl_override")
+                else ext_ttl
+            )
+            origin_state = getattr(agent, "state_name", None)
+            if effective_ttl is not None:
+                if "blocks" in ret_msg and isinstance(ret_msg["blocks"], list):
+                    for b in ret_msg["blocks"]:
+                        b["ttl"] = effective_ttl
+                        b["remaining_turns"] = effective_ttl
+                        b["expired"] = (effective_ttl == 0)
+                        if b.get("origin_state") is None:
+                            b["origin_state"] = origin_state
+                else:
+                    ext_name = "ttl" if (ext_ttl is not None and effective_ttl == ext_ttl) else None
+                    ret_msg["blocks"] = [asdict(ContentBlock(
+                        type="tool_result",
+                        content=ret_msg.get("content", ""),
+                        ttl=effective_ttl,
+                        remaining_turns=effective_ttl,
+                        origin_state=origin_state,
+                        extension=ext_name,
+                        expired=(effective_ttl == 0),
+                    ))]
+            elif ext_ttl is not None and "blocks" in ret_msg and isinstance(ret_msg["blocks"], list):
+                for b in ret_msg["blocks"]:
+                    b["ttl"] = None
+                    b["remaining_turns"] = None
+                    b["expired"] = False
     except Exception as e:
         ret_msg = {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": f"Tool Execution Error: {str(e)}"}
 
-    content_str = str(ret_msg.get("content", ""))
+    content_chars = content_char_estimate(ret_msg.get("content", ""))
     if journal:
         journal.record("TOOL_RESULT", {
-            "call_id": tc.get("id"), "tool": name, "result_chars": len(content_str), "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
+            "call_id": tc.get("id"), "tool": name, "result_chars": content_chars, "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
         })
     return ret_msg
 
@@ -539,7 +575,8 @@ def _lazy_arg_check(argv):
 
     def show_routines():
         console.print("\n[bold cyan]📋 Available Routines:[/bold cyan]")
-        routines_dir = Path.home() / ".local" / "share" / "ask" / "routines"
+        cfg = _load_raw_config()
+        routines_dir = Path(os.path.expanduser(defaults.get(cfg, "custom_routines_dir")))
         if routines_dir.exists():
             for f in sorted(routines_dir.glob("*.md")): console.print(f"  • {f.stem}")
         else: console.print("  (Directory not found or no routines yet)")
@@ -547,9 +584,25 @@ def _lazy_arg_check(argv):
     def show_agents():
         console.print("\n[bold cyan]📋 Available Agents:[/bold cyan]")
         agents_path = assets_dir / "agents"
-        if agents_path.exists():
-            for f in sorted(agents_path.glob("*.json")): console.print(f"  • {f.stem}")
-        else: console.print("  (Directory not found)")
+        builtin = {f.stem for f in agents_path.glob("*.json")} if agents_path.exists() else set()
+        cfg = _load_raw_config()
+        custom_root = Path(os.path.expanduser(defaults.get(cfg, "custom_agents_dir")))
+        custom = set()
+        if custom_root.exists():
+            for d in custom_root.iterdir():
+                if d.is_dir() and ((d / "agent.json").exists() or (d / f"{d.name}.json").exists()):
+                    custom.add(d.name)
+        all_names = sorted(builtin | custom)
+        if all_names:
+            for name in all_names:
+                if name in custom and name in builtin:
+                    console.print(f"  • {name} [dim](custom override)[/dim]")
+                elif name in custom:
+                    console.print(f"  • {name} [dim](custom)[/dim]")
+                else:
+                    console.print(f"  • {name}")
+        else:
+            console.print("  (Directory not found)")
 
     def print_eval_help(name):
         if name not in EVAL_REGISTRY:
@@ -622,6 +675,7 @@ async def main():
     parser.add_argument("-e", "--evaluator", type=str, help="Evaluator to run")
     parser.add_argument("-r", "--routine", type=str, help="Routine to load")
     parser.add_argument("-s", "--sandbox", action="store_true", help="Run in bwrap sandbox")
+    parser.add_argument("-m", "--media", action="append", default=[], help="Attach image, video, or audio file/URL (repeatable)")
     parser.add_argument("--oobe", action="store_true", help="Run first-run setup wizard")
     args = parser.parse_args()
 
@@ -640,7 +694,7 @@ async def main():
         sys.exit(0)
 
     # --- Guard: no query + piped input → show help and exit ---
-    if not args.query and sys.stdin.isatty():
+    if not args.query and not args.media and sys.stdin.isatty():
         parser.print_help()
         sys.exit(0)
 
@@ -700,6 +754,8 @@ async def main():
                     if "tokens" in loaded:
                         ctx.current_tokens = loaded["tokens"]
                     internal_msgs = loaded.get("messages", [])
+                    if "media_permissions" in loaded and isinstance(loaded["media_permissions"], dict):
+                        ctx.media_permissions = dict(loaded["media_permissions"])
                     if internal_msgs and agent.gc_active():
                         live_ids = {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")}
                         for m in internal_msgs:
@@ -715,21 +771,37 @@ async def main():
         identity = f"Agent Name: {agent.name}\nAgent Purpose: {agent.profile.get('description', '')}"
         internal_msgs.append({"id": "sys", "role": "system", "content": identity.replace("  ", " ").strip(), "gc": False})
 
-    if user_query:
-        # NOTE: Removed automatic state setting! Let the AI manage it.
-        internal_msgs.append({"id": gen_id("usr"), "role": "user", "content": user_query, "gc": False})
-        journal = getattr(ctx, "journal", None)
-        if journal:
-            journal.record("USER_PROMPT", {
-                "query_chars": len(user_query),
-                "preview": user_query[:200]
-            })
-
     # Resolve provider and model (detects hot loaded models or guides selection)
     await ctx.resolve_provider_and_model(has_explicit_provider=bool(args.api_provider))
 
     # Now that we have a guaranteed model, fetch its true context size
     await ctx.init_context_limit()
+
+    if user_query or args.media:
+        msg_content: object = user_query
+        if args.media:
+            media_parts = []
+            target_model = ctx.config.get("model") or ""
+            for item in args.media:
+                try:
+                    part, media_type, _ = build_media_part(item)
+                except Exception as e:
+                    console.print(f"[bold red]Media error:[/bold red] {e}")
+                    sys.exit(1)
+                allowed, reason = await ctx.check_media_permission(media_type, source_desc=item, model_name=target_model)
+                if not allowed:
+                    console.print(f"[bold red]Media blocked:[/bold red] {reason}")
+                    sys.exit(1)
+                media_parts.append(part)
+            msg_content = ([{"type": "text", "text": user_query}] if user_query else []) + media_parts
+        internal_msgs.append({"id": gen_id("usr"), "role": "user", "content": msg_content, "gc": False})
+        journal = getattr(ctx, "journal", None)
+        if journal:
+            preview = content_to_text_summary(msg_content)
+            journal.record("USER_PROMPT", {
+                "query_chars": content_char_estimate(msg_content),
+                "preview": preview[:200]
+            })
 
     # Direct Evaluator Invocation
     if args.evaluator:
@@ -766,7 +838,7 @@ async def main():
 
     with open(latest_file, 'w') as f:
         # Save the model to the thread state
-        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}) }, f, indent=2)
+        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}) }, f, indent=2)
 
     turn_count = 0
 
@@ -801,6 +873,7 @@ async def main():
             max_retries = 30
             retry_count = 0
             response_msg = None
+            finish_reason = None
 
             while retry_count < max_retries:
                 try:
@@ -824,7 +897,9 @@ async def main():
 
                     r.raise_for_status()
                     response_data = r.json()
-                    response_msg = response_data['choices'][0]['message']
+                    choice0 = response_data['choices'][0]
+                    response_msg = choice0['message']
+                    finish_reason = choice0.get('finish_reason')
 
                     if "usage" in response_data:
                         ctx.current_tokens = response_data["usage"].get("total_tokens", ctx.current_tokens)
@@ -848,24 +923,109 @@ async def main():
                 break
 
         raw_content = response_msg.get('content') or ""
+        raw_reasoning = response_msg.get('reasoning_content') or response_msg.get('reasoning') or ""
+        tool_calls = response_msg.get("tool_calls") or []
+
+        last_spec = getattr(agent, "_last_spec", None)
+        model_name = (ctx.config.get("model") or "") if ctx else ""
+        custom_models_dir = getattr(ctx, "custom_models_dir", None) if ctx else None
+        reasoning_pairs = (
+            last_spec.tokens.get("reasoning", [])
+            if last_spec is not None and getattr(last_spec, "tokens", None)
+            else ModelResolver.get_tokens(model_name, "reasoning", custom_models_dir=custom_models_dir)
+        )
+        if raw_content and reasoning_pairs:
+            cleaned_content, extracted_reasoning = ModelResolver.extract_token_spans(raw_content, reasoning_pairs)
+            if extracted_reasoning:
+                raw_content = cleaned_content.strip()
+                if not raw_reasoning:
+                    raw_reasoning = "\n".join(part.strip() for part in extracted_reasoning if part.strip())
+
+        tool_pairs = (
+            last_spec.tokens.get("tool_call", [])
+            if last_spec is not None and getattr(last_spec, "tokens", None)
+            else ModelResolver.get_tokens(model_name, "tool_call", custom_models_dir=custom_models_dir)
+        )
+        tc_fmt = getattr(last_spec, "tool_call_format", "auto") if last_spec is not None else "auto"
+
+        if not tool_calls and args.interactive and tool_pairs:
+            if raw_content:
+                cleaned_content, parsed_calls = ModelResolver.parse_tool_calls(raw_content, tool_pairs, fmt=tc_fmt)
+                if parsed_calls:
+                    raw_content = cleaned_content
+                    tool_calls = parsed_calls
+                elif reasoning_pairs and not raw_reasoning:
+                    for r_start, r_end in reasoning_pairs:
+                        if r_start and r_start in raw_content and (not r_end or r_end not in raw_content.split(r_start, 1)[1]):
+                            idx = raw_content.index(r_start)
+                            after_start = raw_content[idx + len(r_start):]
+                            closed_r, r_calls = ModelResolver.extract_trailing_tool_calls_from_reasoning(
+                                after_start, tool_pairs, reasoning_pairs, fmt=tc_fmt
+                            )
+                            if r_calls:
+                                raw_content = raw_content[:idx].strip()
+                                raw_reasoning = closed_r
+                                tool_calls = r_calls
+                                break
+            if not tool_calls and raw_reasoning:
+                closed_r, r_calls = ModelResolver.extract_trailing_tool_calls_from_reasoning(
+                    raw_reasoning, tool_pairs, reasoning_pairs, fmt=tc_fmt
+                )
+                if r_calls:
+                    raw_reasoning = closed_r
+                    tool_calls = r_calls
+
         if agent.gc_active():
             raw_content = scrub_hallucinated_ids(raw_content, {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")})
         ast_msg = {"id": gen_id("ast"), "role": "assistant", "content": raw_content, "origin_state": agent.state_name, "gc": False}
         active_extensions = agent.get_active_extensions()
         for ext in active_extensions:
             ext.on_assistant_message(ast_msg, agent)
-        if "tool_calls" in response_msg:
-            ast_msg["tool_calls"] = response_msg["tool_calls"]
+        if raw_reasoning:
+            thinking_active = bool(last_spec and last_spec.thinking_enabled)
+            preserve_reasoning = bool(last_spec and last_spec.template_kwargs.get("preserve_thinking"))
+            if "blocks" not in ast_msg and raw_content:
+                ast_msg["blocks"] = [asdict(ContentBlock(
+                    type="text",
+                    content=raw_content,
+                    origin_state=agent.state_name,
+                ))]
+            if thinking_active and preserve_reasoning:
+                reasoning_ttl = agent.ttl_override("reasoning")
+                reasoning_expired = (reasoning_ttl == 0)
+            else:
+                reasoning_ttl = 0 if thinking_active else None
+                reasoning_expired = True
+            ast_msg.setdefault("blocks", []).insert(0, asdict(ContentBlock(
+                type="reasoning",
+                content=raw_reasoning,
+                ttl=reasoning_ttl,
+                remaining_turns=reasoning_ttl,
+                origin_state=agent.state_name,
+                visible_to_user=False,
+                expired=reasoning_expired,
+            )))
+        if tool_calls:
+            ast_msg["tool_calls"] = tool_calls
 
         journal = getattr(ctx, "journal", None)
         if journal:
             journal.record("ASSISTANT_REPLY", {
-                "id": ast_msg["id"], "state": agent.state_name, "tool_calls_count": len(response_msg.get("tool_calls", [])), "turn": getattr(agent, "_turn_count", 0)
+                "id": ast_msg["id"],
+                "state": agent.state_name,
+                "tool_calls_count": len(tool_calls),
+                "content_chars": len(raw_content),
+                "reasoning_chars": len(raw_reasoning),
+                "finish_reason": finish_reason,
+                "turn": getattr(agent, "_turn_count", 0),
             })
+
+        # Tick prior turn-based TTL blocks before appending this turn's message so
+        # ttl=1 blocks authored on this turn remain live for the next API call.
+        tick_turn_blocks(internal_msgs, agent.state_name)
 
         # 1. APPEND THE MESSAGE TO THE THREAD
         internal_msgs.append(ast_msg)
-        tick_turn_blocks(internal_msgs, agent.state_name)
 
         # 2. PRINT TEXT TO CONSOLE
         if ast_msg["content"]:
@@ -875,27 +1035,32 @@ async def main():
             clean_display = clean_display.strip()
             if clean_display:
                 console.print(Markdown(clean_display))
+        elif not tool_calls:
+            console.print(
+                f"[dim yellow]⚠ Assistant returned empty content "
+                f"(finish_reason={finish_reason or 'unknown'}, reasoning_chars={len(raw_reasoning)}).[/dim yellow]"
+            )
 
         # 3. HANDLE TOOLS
-        if "tool_calls" in response_msg:
-            console.print(f"\n[bold cyan]🔧 Executing {len(response_msg['tool_calls'])} tool(s)...[/bold cyan]")
+        if tool_calls:
+            console.print(f"\n[bold cyan]🔧 Executing {len(tool_calls)} tool(s)...[/bold cyan]")
 
 
             results = []
-            for tc in response_msg["tool_calls"]:
+            for tc in tool_calls:
                 results.append(await _run_tool(tc, ctx, agent, internal_msgs))
             internal_msgs.extend(results)
 
             # Persist state alongside messages
             with open(latest_file, 'w') as f:
-                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}) }, f, indent=2)
+                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}) }, f, indent=2)
 
             console.print("[bold green]✅ Tools completed.[/bold green]\n")
             continue
 
         # 4. IF NO TOOLS, SAVE FINAL STATE AND BREAK
         with open(latest_file, 'w') as f:
-            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}) }, f, indent=2)
+            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}) }, f, indent=2)
         break
 
 if __name__ == "__main__":

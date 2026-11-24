@@ -22,7 +22,7 @@ async def gold_star_evaluator_handler(ctx, agent, input_data, eval_msgs, config)
     if not session_name:
         return EvalResult(status="FAIL", reasoning="No session name provided. Usage: ask -e gold_star_eval \"<session_name>\"")
 
-    session_dir = Path.home() / ".local" / "share" / "ask" / "threads"
+    session_dir = getattr(ctx, "threads_dir", None) or (Path.home() / ".local" / "share" / "ask" / "threads")
 
     # Find all JSON files
     all_files = list(session_dir.glob("*.json"))

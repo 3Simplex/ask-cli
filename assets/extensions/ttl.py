@@ -6,11 +6,11 @@ from assets.extensions.base import BaseToolExtension
 
 
 def _parse_ttl_turns(raw_ttl):
-    """Parse an optional positive integer turn count from LLM tool arguments."""
+    """Parse an optional non-negative integer turn count from LLM tool arguments."""
     if raw_ttl is None:
         return None
     if isinstance(raw_ttl, bool):
-        raise ValueError("Invalid ttl: expected an integer >= 1, got boolean.")
+        raise ValueError("Invalid ttl: expected an integer >= 0, got boolean.")
     if isinstance(raw_ttl, int):
         turns = raw_ttl
     elif isinstance(raw_ttl, float) and raw_ttl.is_integer():
@@ -22,12 +22,12 @@ def _parse_ttl_turns(raw_ttl):
         try:
             turns = int(cleaned)
         except ValueError as exc:
-            raise ValueError(f"Invalid ttl '{raw_ttl}': expected an integer >= 1.") from exc
+            raise ValueError(f"Invalid ttl '{raw_ttl}': expected an integer >= 0.") from exc
     else:
-        raise ValueError(f"Invalid ttl '{raw_ttl}': expected an integer >= 1.")
+        raise ValueError(f"Invalid ttl '{raw_ttl}': expected an integer >= 0.")
 
-    if turns < 1:
-        raise ValueError(f"Invalid ttl '{raw_ttl}': must be >= 1.")
+    if turns < 0:
+        raise ValueError(f"Invalid ttl '{raw_ttl}': must be >= 0.")
     return turns
 
 
@@ -37,7 +37,7 @@ def _parse_ttl_turns(raw_ttl):
 )
 class TtlExtension(BaseToolExtension):
 
-    default_exclude = {"set_state", "gc", "create_state", "delete_state"}
+    default_exclude = set()
 
     def prompt_instructions(self, agent, state_cfg, tools_whitelist, interactive=False):
         if not interactive:
@@ -45,9 +45,14 @@ class TtlExtension(BaseToolExtension):
         if not any(self.applies_to_tool(t, agent, state_cfg) for t in tools_whitelist):
             return ""
         return (
-            "- Expiring Tool Results (`ttl`): Pass optional integer `ttl` (>= 1) on a tool call to expire "
-            "that call's result message after N turns in which it is visible (e.g., `ttl=1` for read-once results). "
-            "Expired results appear as `[Output expired]`."
+            "- Output Retention (`ttl`): Tool outputs remain in history unless given a finite `ttl` or "
+            "removed with `gc`. An integer `ttl=N` (>= 1) keeps the output visible for N turns in states "
+            "where it is shown, then permanently replaces it with `[Output expired]`; `ttl=0` expires "
+            "immediately at the end of the turn before follow-up reads. Once expired, raw output cannot be "
+            "recovered without re-running the call, so retain needed details in assistant text (note that "
+            "`<scratch>` also expires on state exit) or re-fetch with an appropriate scope before expiry. "
+            "When paired with `scope_to_states`, the `ttl` countdown pauses while masked as "
+            "`[Output deferred to state: <states>]` and only ticks down in listed states."
         )
 
     def transform_tool_schema(self, tool_name, schema, agent, state_cfg):
@@ -57,8 +62,15 @@ class TtlExtension(BaseToolExtension):
         props = params.setdefault("properties", {})
         props["ttl"] = {
             "type": "integer",
-            "minimum": 1,
-            "description": "Optional number of turns (integer >= 1) to keep this tool result message visible before expiring it (e.g. 1 for read-once). Omit to keep indefinitely.",
+            "minimum": 0,
+            "description": (
+                "Optional turn retention lifetime for this output. Omit to retain indefinitely until pruned "
+                "with gc (recommended whenever details may be referenced across follow-up steps or states). "
+                "N >= 1 keeps the output visible for N turns in visible states before permanently becoming "
+                "[Output expired], so synthesize needed facts into retained text or re-fetch before expiry. "
+                "With scope_to_states, the countdown pauses while deferred outside listed states. "
+                "0 expires the output immediately at the end of the turn without retaining it."
+            ),
         }
         return schema
 
@@ -73,10 +85,12 @@ class TtlExtension(BaseToolExtension):
         ret_msg = await call_next(args)
 
         if ttl_turns is not None:
+            ret_msg["_extension_ttl"] = ttl_turns
             if "blocks" in ret_msg and isinstance(ret_msg["blocks"], list):
                 for b in ret_msg["blocks"]:
                     b["ttl"] = ttl_turns
                     b["remaining_turns"] = ttl_turns
+                    b["expired"] = (ttl_turns == 0)
             else:
                 ret_msg["blocks"] = [asdict(ContentBlock(
                     type="tool_result",
@@ -85,5 +99,6 @@ class TtlExtension(BaseToolExtension):
                     remaining_turns=ttl_turns,
                     origin_state=origin_state,
                     extension=self.name,
+                    expired=(ttl_turns == 0),
                 ))]
         return ret_msg

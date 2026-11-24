@@ -32,6 +32,31 @@ Create `assets/agents/your-agent.json`:
 The `description` may reference context providers via `{name}` template syntax
 (see `docs/context-providers.md`).
 
+## `ttl_override` & Dynamic State Toggle
+
+Profiles may define `"ttl_override"` for `"reasoning"`, `"tool_result"` (catch-all
+for tools), or specific tool names. Values may be:
+
+- `null` (keep forever) or `0` (expire immediately at end of turn) or integer `>= 1`
+- `[ttl, priority]` (or `{"ttl": ..., "priority": ...}`), where **lower priority wins**
+  (defaults: extension=`1`, state=`2`, agent=`3`; ties prefer extension > state > agent,
+  then specific tool key > `"tool_result"`).
+
+`"dynamic_states": {"ttl_override": true|false}` controls whether dynamic states
+created via `create_state` may declare their own `ttl_override` map.
+
+## Custom Agent Overrides (`~/.local/share/ask`)
+
+To customize or add an agent without editing the repository, place files in
+`~/.local/share/ask/agents/<name>/agent.json` (or `<name>.json`) and/or
+`~/.local/share/ask/agents/<name>/states.json` (overrideable via
+`custom_agents_dir` in `config.json`). Each file is preferred over the built-in
+default of the same name (missing files fall back per-file to built-in assets).
+
+Custom model profiles live in `~/.local/share/ask/models/<name>.json`
+(overrideable via `custom_models_dir` in `config.json`) and take precedence over
+built-in `assets/models/*.json`.
+
 ## Run It
 
 ```bash

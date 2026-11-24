@@ -7,8 +7,8 @@ from typing import List, Optional, Dict, Any, Union
 
 @dataclass
 class ContentBlock:
-    type: str = "text"                      # "text", "scratch", "tool_result"
-    content: str = ""
+    type: str = "text"                      # "text", "scratch", "tool_result", "reasoning"
+    content: Any = ""
     states: Optional[List[str]] = None      # Specific states where this block is visible
     ttl: Optional[Union[str, int]] = None   # e.g., "state_exit" or integer turn count
     origin_state: Optional[str] = None     # State where this block was authored
@@ -18,8 +18,11 @@ class ContentBlock:
     remaining_turns: Optional[int] = None   # Countdown for turn-based TTLs
 
     def __post_init__(self) -> None:
-        if isinstance(self.ttl, int) and not isinstance(self.ttl, bool) and self.remaining_turns is None:
-            self.remaining_turns = self.ttl
+        if isinstance(self.ttl, int) and not isinstance(self.ttl, bool):
+            if self.remaining_turns is None:
+                self.remaining_turns = self.ttl
+            if self.remaining_turns <= 0:
+                self.expired = True
 
 def expire_state_blocks(internal_msgs: Optional[List[Dict[str, Any]]], state_name: str, include_scoped_tools: bool = False) -> None:
     """Permanently expire state_exit blocks from state_name (and optionally tool scopes on state deletion/overwrite)."""
@@ -58,10 +61,13 @@ def tick_turn_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_stat
             if rem <= 0:
                 b["expired"] = True
 
-def project_blocks_for_state(blocks: List[Dict[str, Any]], current_state: str, is_tool_msg: bool = False) -> str:
-    """Project a message's blocks into visible text for the active state."""
+def project_blocks_for_state(blocks: List[Dict[str, Any]], current_state: str, is_tool_msg: bool = False) -> Union[str, List[Dict[str, Any]]]:
+    """Project a message's blocks into visible text (or multimodal parts list) for the active state."""
     visible = []
     for b in blocks:
+        if b.get("type") == "reasoning":
+            continue
+
         if b.get("expired"):
             if is_tool_msg:
                 visible.append("[Output expired]")
@@ -79,4 +85,37 @@ def project_blocks_for_state(blocks: List[Dict[str, Any]], current_state: str, i
 
         visible.append(b.get("content", ""))
 
-    return "".join(visible)
+    if any(isinstance(item, (list, dict)) for item in visible):
+        parts: List[Dict[str, Any]] = []
+        for item in visible:
+            if isinstance(item, list):
+                for sub in item:
+                    if isinstance(sub, dict):
+                        parts.append(sub)
+                    elif isinstance(sub, str) and sub:
+                        parts.append({"type": "text", "text": sub})
+            elif isinstance(item, dict):
+                parts.append(item)
+            elif isinstance(item, str) and item:
+                parts.append({"type": "text", "text": item})
+        return parts
+
+    return "".join(item for item in visible if isinstance(item, str))
+
+
+def project_reasoning_for_state(blocks: List[Dict[str, Any]], current_state: str) -> str:
+    """Project live, in-state reasoning blocks for wire replay."""
+    parts = []
+    for b in blocks:
+        if b.get("type") != "reasoning":
+            continue
+        if b.get("expired"):
+            continue
+        allowed_states = b.get("states")
+        if allowed_states is not None and current_state not in allowed_states:
+            continue
+        if b.get("ttl") == "state_exit" and b.get("origin_state") != current_state:
+            continue
+        if b.get("content"):
+            parts.append(b["content"])
+    return "".join(parts)

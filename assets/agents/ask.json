@@ -25,13 +25,25 @@
     "gc",
     "set_state"
   ],
+  "dynamic_states": {
+    "ttl_override": false
+  },
+  "ttl_override": {
+    "reasoning": null,
+    "tool_result": null,
+    "run": null,
+    "search": null,
+    "read": null,
+    "gc": null,
+    "set_state": null
+  },
   "extensions": {
     "scratch": {},
     "scope_to_states": {
       "tools": ["run", "read", "search"]
     },
     "ttl": {
-      "tools": ["run", "read", "search"]
+      "tools": []
     }
   }
 }

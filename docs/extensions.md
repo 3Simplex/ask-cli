@@ -24,7 +24,7 @@ disable (`false`) per state in `assets/states/<name>/states.json`:
       "tools": ["run", "read", "search"]
     },
     "ttl": {
-      "tools": ["run", "read", "search"]
+      "tools": []
     }
   }
 }
@@ -33,6 +33,7 @@ disable (`false`) per state in `assets/states/<name>/states.json`:
 - **List shorthand:** `"extensions": ["scratch"]` enables extensions with empty `{}` config.
 - **State override:** State config merges over agent config; `"scratch": false` disables it in that state.
 - **Tool targeting (`BaseToolExtension`):** `"tools"` accepts a list of tool names or `"*"` (with optional `"exclude"`).
+  Built-in agent profiles ship with `"ttl": {"tools": []}` (disabled by default; enable in custom agent overrides as needed).
 
 ## Block Lifecycles
 
@@ -40,7 +41,7 @@ Extensions persist per-message state inside `msg["blocks"]` (`assets/core/blocks
 
 - **`scratch`:** Inline `<scratch>...</scratch>` tags are stripped from console display (`format_display`), kept visible only in `origin_state`, and permanently expired (`expired: true`) when leaving that state or when a dynamic state is deleted or overwritten (`create_state`).
 - **`scope_to_states`:** Adds an optional `scope_to_states` list parameter to targeted tools. Outside listed states, tool messages stay paired in history as `[Output deferred to state: <states>]`; deleting or overwriting a dynamic state prunes that state from `states` (expiring the block if none remain).
-- **`ttl`:** Adds an optional integer `ttl >= 1` parameter to targeted tools. `tick_turn_blocks` decrements `remaining_turns` only on turns where the block is visible in the active state (deferred blocks do not tick down) and expires the block (`[Output expired]`) at `0`.
+- **`ttl`:** Adds an optional integer `ttl >= 0` parameter to targeted tools (`0` expires immediately at turn end; `N >= 1` counts down only on visible turns and pauses while deferred by `scope_to_states`). Explicit extension `ttl` defaults to priority `1` (winning over unprioritized state/agent `ttl_override` rules).
 
 ## Creating an Extension
 

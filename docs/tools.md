@@ -30,6 +30,11 @@ the `@ask_tool` decorator. To add a tool, simply drop the file in
 > Note: the import path is `assets.core.registry` (the registry lives at
 > `assets/core/registry.py`).
 
+## Built-in Behavior Notes
+
+- **`read`**: detects local/remote media (`image`, `video`, `audio`) by extension/MIME, checks the active model's `multimodal` policy (`on` | `off` | `auto`) via per-session user permission, and returns multimodal content parts that compose with `ttl` / `ttl_override` and `scope_to_states`.
+- **`create_state`**: dynamically exposes an optional `ttl_override` schema field when `"dynamic_states": {"ttl_override": true}` is enabled on the active agent profile.
+
 <!-- BEGIN GENERATED: tools — do not edit, produced by generate_docs.py -->
 
 | Tool | Purpose | Args |

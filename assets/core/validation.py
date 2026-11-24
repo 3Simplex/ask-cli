@@ -73,3 +73,34 @@ def normalize_extensions(value: Any) -> Dict[str, Optional[Dict[str, Any]]]:
                 out[k] = {}
         return out
     return {}
+
+
+def coerce_ttl_turns(raw: Any) -> Optional[int]:
+    """Normalise a profile/state-supplied ttl entry to a non-negative turn count.
+
+    Returns None (= keep forever) for null, absent, bool, strings (including
+    'state_exit', which is reserved for scratch), negative ints, or malformed values.
+    0 means immediate expiry at the end of the turn.
+    """
+    if isinstance(raw, bool) or not isinstance(raw, int):
+        return None
+    return raw if raw >= 0 else None
+
+
+def parse_ttl_override_entry(raw: Any, default_priority: int) -> Tuple[Optional[int], int]:
+    """Parse a ttl_override value into (ttl_or_None, priority).
+
+    Supports scalar (int | None), [ttl, priority], or {"ttl": ..., "priority": ...}.
+    Lower priority integers win. Invalid priorities fall back to default_priority.
+    """
+    if isinstance(raw, (list, tuple)):
+        ttl_raw = raw[0] if len(raw) > 0 else None
+        prio_raw = raw[1] if len(raw) > 1 else default_priority
+        prio = prio_raw if (isinstance(prio_raw, int) and not isinstance(prio_raw, bool)) else default_priority
+        return coerce_ttl_turns(ttl_raw), prio
+    if isinstance(raw, dict):
+        ttl_raw = raw.get("ttl")
+        prio_raw = raw.get("priority", default_priority)
+        prio = prio_raw if (isinstance(prio_raw, int) and not isinstance(prio_raw, bool)) else default_priority
+        return coerce_ttl_turns(ttl_raw), prio
+    return coerce_ttl_turns(raw), default_priority

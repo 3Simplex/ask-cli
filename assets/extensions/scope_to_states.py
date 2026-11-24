@@ -19,8 +19,10 @@ class ScopeToStatesExtension(BaseToolExtension):
         if not any(self.applies_to_tool(t, agent, state_cfg) for t in tools_whitelist):
             return ""
         return (
-            "- Deferred Tool Results (`scope_to_states`): Tool outputs showing "
-            "`[Output deferred to state: <states>]` are masked outside listed states to preserve context."
+            "- State-Scoped Tool Results (`scope_to_states`): Restricting a call to specific states keeps its "
+            "raw output masked as `[Output deferred to state: <states>]` in all other states—including the "
+            "current state if omitted from the list. Include the current state when you need the output "
+            "immediately before transitioning, and note that any `ttl` countdown pauses while masked."
         )
 
     def transform_tool_schema(self, tool_name, schema, agent, state_cfg):
@@ -33,7 +35,12 @@ class ScopeToStatesExtension(BaseToolExtension):
         props["scope_to_states"] = {
             "type": "array",
             "items": {"type": "string"},
-            "description": f"Optional list of states where output of this call should be visible{hint}. If omitted, output is visible across all states.",
+            "description": (
+                f"Optional list of states where this output will be visible{hint}. Outside those states "
+                "(including immediately in the current state if omitted), the output appears as "
+                "[Output deferred to state: <states>] and any ttl countdown pauses until entering a listed state. "
+                "Omit to keep the output visible across all states."
+            ),
         }
         return schema
 

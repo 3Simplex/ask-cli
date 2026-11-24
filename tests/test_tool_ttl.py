@@ -14,11 +14,12 @@ from assets.core.registry import TOOL_REGISTRY
 
 
 PROBE_TOOL = "_ttl_probe_tool"
+REPO_ASSETS = Path(__file__).resolve().parent.parent / "assets"
 
 
 class _StubCtx:
     def __init__(self, model="test-model"):
-        self.base_dir = Path(__file__).resolve().parent.parent / "assets"
+        self.base_dir = REPO_ASSETS
         self.config = {"model": model}
         self.active_routine = None
 
@@ -43,7 +44,7 @@ def _make_agent(states, state_name, profile_tools, profile_ext=None):
 class ToolTtlExtensionTests(unittest.TestCase):
     def setUp(self):
         self._orig_assets = os.environ.get("ASK_ASSETS_DIR")
-        os.environ["ASK_ASSETS_DIR"] = str(Path(__file__).resolve().parent.parent / "assets")
+        os.environ["ASK_ASSETS_DIR"] = str(REPO_ASSETS)
         self._saved = TOOL_REGISTRY.get(PROBE_TOOL)
         self.seen_args = None
         self.calls = 0
@@ -79,7 +80,7 @@ class ToolTtlExtensionTests(unittest.TestCase):
         else:
             os.environ.pop("ASK_ASSETS_DIR", None)
 
-    def test_schema_augments_targeted_tools_as_optional_and_excludes_control_tools(self):
+    def test_default_exclude_is_empty_and_explicit_exclude_works(self):
         agent = _make_agent(
             {
                 "action": {"allowed_tools": [PROBE_TOOL, "gc", "set_state"]},
@@ -98,26 +99,53 @@ class ToolTtlExtensionTests(unittest.TestCase):
         probe_params = tools_by_name[PROBE_TOOL]["parameters"]
         self.assertIn("ttl", probe_params["properties"])
         self.assertEqual(probe_params["properties"]["ttl"]["type"], "integer")
-        self.assertEqual(probe_params["properties"]["ttl"]["minimum"], 1)
+        self.assertEqual(probe_params["properties"]["ttl"]["minimum"], 0)
         self.assertNotIn("ttl", probe_params["required"])
-        self.assertNotIn("ttl", tools_by_name["gc"]["parameters"]["properties"])
-        self.assertNotIn("ttl", tools_by_name["set_state"]["parameters"]["properties"])
-        self.assertIn("Expiring Tool Results (`ttl`)", p_action["messages"][0]["content"])
+        self.assertIn("ttl", tools_by_name["gc"]["parameters"]["properties"])
+        self.assertIn("ttl", tools_by_name["set_state"]["parameters"]["properties"])
+        self.assertIn("Output Retention (`ttl`)", p_action["messages"][0]["content"])
+
+        agent_excl = _make_agent(
+            {"action": {"allowed_tools": [PROBE_TOOL, "gc", "set_state"]}},
+            "action",
+            [PROBE_TOOL, "gc", "set_state"],
+            profile_ext={"ttl": {"tools": "*", "exclude": ["gc", "set_state"]}},
+        )
+        p_excl = asyncio.run(agent_excl.get_api_payload(
+            [{"role": "system", "content": "Base"}],
+            {},
+            interactive=True,
+        ))
+        excl_tools = {t["function"]["name"]: t["function"] for t in p_excl["tools"]}
+        self.assertIn("ttl", excl_tools[PROBE_TOOL]["parameters"]["properties"])
+        self.assertNotIn("ttl", excl_tools["gc"]["parameters"]["properties"])
+        self.assertNotIn("ttl", excl_tools["set_state"]["parameters"]["properties"])
 
         p_non_interactive = asyncio.run(agent.get_api_payload(
             [{"role": "system", "content": "Base"}],
             {},
             interactive=False,
         ))
-        self.assertNotIn("Expiring Tool Results", p_non_interactive["messages"][0]["content"])
+        self.assertNotIn("Output Retention (`ttl`)", p_non_interactive["messages"][0]["content"])
 
-        agent.state_name = "idle"
-        p_idle = asyncio.run(agent.get_api_payload(
+        agent_disabled = _make_agent(
+            {"idle": {"allowed_tools": ["set_state"]}},
+            "idle",
+            ["set_state"],
+            profile_ext={"ttl": {"tools": []}},
+        )
+        p_idle = asyncio.run(agent_disabled.get_api_payload(
             [{"role": "system", "content": "Base"}],
             {},
             interactive=True,
         ))
-        self.assertNotIn("Expiring Tool Results", p_idle["messages"][0]["content"])
+        self.assertNotIn("Output Retention (`ttl`)", p_idle["messages"][0]["content"])
+
+    def test_bundled_agents_disable_ttl_extension_by_default(self):
+        ctx = _StubCtx()
+        for agent_name in ("ask", "dev", "linux"):
+            agent = Agent(ctx, agent_name)
+            self.assertEqual(agent.profile["extensions"]["ttl"]["tools"], [])
 
     def test_omitted_or_blank_ttl_strips_arg_without_attaching_blocks(self):
         agent = _make_agent({"action": {"allowed_tools": [PROBE_TOOL]}}, "action", [PROBE_TOOL], profile_ext=["ttl"])
@@ -130,11 +158,26 @@ class ToolTtlExtensionTests(unittest.TestCase):
 
     def test_invalid_ttl_aborts_before_running_tool(self):
         agent = _make_agent({"action": {"allowed_tools": [PROBE_TOOL]}}, "action", [PROBE_TOOL], profile_ext=["ttl"])
-        for bad in (0, -2, "abc", True):
+        for bad in (-1, -2, "abc", True):
             tc = {"id": "call_bad", "function": {"name": PROBE_TOOL, "arguments": json.dumps({"target": "a.txt", "ttl": bad})}}
             msg = asyncio.run(ask._run_tool(tc, None, agent, []))
             self.assertEqual(self.calls, 0)
             self.assertTrue(msg["content"].startswith("Tool Execution Error:"))
+
+    def test_ttl_zero_expires_immediately(self):
+        agent = _make_agent({"action": {"allowed_tools": [PROBE_TOOL]}}, "action", [PROBE_TOOL], profile_ext=["ttl"])
+        tc = {"id": "call_zero", "function": {"name": PROBE_TOOL, "arguments": json.dumps({"target": "tmp.txt", "ttl": 0})}}
+        tool_msg = asyncio.run(ask._run_tool(tc, None, agent, []))
+        self.assertEqual(tool_msg["blocks"][0]["ttl"], 0)
+        self.assertEqual(tool_msg["blocks"][0]["remaining_turns"], 0)
+        self.assertTrue(tool_msg["blocks"][0]["expired"])
+
+        history = [
+            {"id": "ast_1", "role": "assistant", "content": "", "tool_calls": [{"id": "call_zero", "function": {"name": PROBE_TOOL}}]},
+            tool_msg,
+        ]
+        p = asyncio.run(agent.get_api_payload(history, {}, interactive=True))
+        self.assertEqual(p["messages"][1]["content"], "[Output expired]")
 
     def test_turn_ttl_expires_after_n_visible_turns_and_keeps_pairing(self):
         agent = _make_agent({"action": {"allowed_tools": [PROBE_TOOL]}}, "action", [PROBE_TOOL], profile_ext=["ttl"])
@@ -256,6 +299,8 @@ class ToolTtlExtensionTests(unittest.TestCase):
         block = ContentBlock(ttl=3)
         self.assertEqual(block.remaining_turns, 3)
         self.assertEqual(asdict(block)["remaining_turns"], 3)
+        self.assertTrue(ContentBlock(ttl=0).expired)
+        self.assertEqual(ContentBlock(ttl=0).remaining_turns, 0)
         self.assertIsNone(ContentBlock(ttl="state_exit").remaining_turns)
         self.assertIsNone(ContentBlock(ttl=True).remaining_turns)
 

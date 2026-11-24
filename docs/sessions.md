@@ -4,14 +4,21 @@ related: ["states.md", "config.md"]
 ---
 # Sessions
 
-Sessions are saved to `~/.local/share/ask/threads/*.json`:
+Sessions are saved to `~/.local/share/ask/threads/*.json` (overrideable via `threads_dir`
+in `config.json`), alongside append-only `.jsonl` audit journals:
 
 ```json
 {
-  "state": "current_state",
+  "provider": "freetoken",
   "model": "selected_model_id",
-  "messages": [...]
+  "state": "current_state",
+  "messages": [...],
+  "dynamic_states": {},
+  "tombstoned_states": {},
+  "media_permissions": {}
 }
 ```
 
-Resume a session with `ask -c LAST` or `ask -c <session_name>`.
+Resume a session with `ask -c LAST` or `ask -c <session_name>`. Attach media on the
+CLI with repeatable `-m` / `--media <path_or_url>`; per-session `"auto"` multimodal
+approvals are persisted in `"media_permissions"` across `-c` resumes.
