@@ -5,10 +5,19 @@ import time
 import copy
 import asyncio
 import subprocess
-from typing import Any, Dict, Tuple
-from .core.registry import TOOL_REGISTRY
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+from . import extensions as _extensions  # noqa: F401 - ensure EXTENSION_REGISTRY populated
+from .core.registry import TOOL_REGISTRY, EXTENSION_REGISTRY
 from .core.models import ModelResolver
-from .core.validation import validate_context_providers, safe_merge_mappings
+from .core.validation import (
+    validate_context_providers,
+    safe_merge_mappings,
+    normalize_extensions,
+    coerce_ttl_turns,
+    parse_ttl_override_entry,
+)
+from .core.blocks import project_blocks_for_state, project_reasoning_for_state, expire_state_blocks
 
 # --- gc ID-hallucination scrub (whitelist form; gate mirrored at call sites) ---
 _ID_BRACKETED = re.compile(r"\[(?P<tok>(?:usr|ast|msg)_[0-9a-f]{6}|sys)\] ?")
@@ -30,11 +39,22 @@ def scrub_hallucinated_ids(content, live_ids):
     Bracketed removal consumes one trailing space; bare removal leaves spacing."""
     if not content:
         return content
+    if isinstance(content, list):
+        cleaned = []
+        for item in content:
+            if isinstance(item, dict) and (item.get("type") == "text" or "text" in item) and isinstance(item.get("text"), str):
+                cleaned.append({**item, "text": scrub_hallucinated_ids(item["text"], live_ids)})
+            else:
+                cleaned.append(item)
+        return cleaned
+    if not isinstance(content, str):
+        return content
     parts = _CODE_SPAN.split(content)
     return "".join(
         p if i % 2 else _scrub_segment(p, live_ids)
         for i, p in enumerate(parts)
     )
+
 
 class Agent:
     async def _resolve_cmd(self, cmd: str) -> str:
@@ -173,6 +193,96 @@ class Agent:
         active = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name) or {}
         return tool_name in active.get("allowed_tools", []) and tool_name in self.profile.get("tools", [])
 
+    def dynamic_ttl_override_enabled(self) -> bool:
+        """True iff the agent profile permits dynamic states to define ttl_override."""
+        profile = getattr(self, "profile", None) or {}
+        dyn = profile.get("dynamic_states")
+        if isinstance(dyn, dict):
+            return bool(dyn.get("ttl_override", False))
+        return False
+
+    def ttl_override(
+        self,
+        target: str,
+        extension_ttl: Optional[int] = None,
+        extension_priority: int = 1,
+    ) -> Optional[int]:
+        """Resolve effective turn-based TTL for 'reasoning' or a tool name.
+
+        Candidates are ranked by (priority, source_rank, specificity) — lower wins:
+          - Default priorities: extension=1, state=2, agent=3.
+          - source_rank: extension=0, state=1, agent=2.
+          - specificity: exact target key=0, 'tool_result' catch-all=1 (non-reasoning only).
+        """
+        candidates = []
+        if extension_ttl is not None and not isinstance(extension_ttl, bool) and isinstance(extension_ttl, int) and extension_ttl >= 0:
+            candidates.append((extension_priority, 0, 0, extension_ttl))
+
+        profile = getattr(self, "profile", None) or {}
+        state_cfg = None
+        is_dynamic_state = False
+        state_name = getattr(self, "state_name", None)
+        if state_name:
+            states = getattr(self, "states", None) or {}
+            dynamic_states = getattr(self, "dynamic_states", None) or {}
+            if state_name in dynamic_states:
+                state_cfg = dynamic_states.get(state_name) or {}
+                is_dynamic_state = True
+            else:
+                state_cfg = states.get(state_name) or {}
+
+        if state_cfg and (not is_dynamic_state or self.dynamic_ttl_override_enabled()):
+            state_map = safe_merge_mappings(state_cfg.get("ttl_override"))
+            if target in state_map:
+                ttl_val, prio = parse_ttl_override_entry(state_map[target], default_priority=2)
+                candidates.append((prio, 1, 0, ttl_val))
+            if target != "reasoning" and "tool_result" in state_map:
+                ttl_val, prio = parse_ttl_override_entry(state_map["tool_result"], default_priority=2)
+                candidates.append((prio, 1, 1, ttl_val))
+
+        profile_map = safe_merge_mappings(profile.get("ttl_override"))
+        if target in profile_map:
+            ttl_val, prio = parse_ttl_override_entry(profile_map[target], default_priority=3)
+            candidates.append((prio, 2, 0, ttl_val))
+        if target != "reasoning" and "tool_result" in profile_map:
+            ttl_val, prio = parse_ttl_override_entry(profile_map["tool_result"], default_priority=3)
+            candidates.append((prio, 2, 1, ttl_val))
+
+        if not candidates:
+            return None
+        _, _, _, winning_ttl = min(candidates, key=lambda c: (c[0], c[1], c[2]))
+        return winning_ttl
+
+    def get_active_extensions(self, state_cfg: Dict[str, Any] = None) -> list:
+        """Resolve active extension instances from agent profile + active state."""
+        profile = getattr(self, "profile", None) or {}
+        if state_cfg is None:
+            states = getattr(self, "states", None) or {}
+            dynamic_states = getattr(self, "dynamic_states", None) or {}
+            state_name = getattr(self, "state_name", "none")
+            state_cfg = dynamic_states.get(state_name) or states.get(state_name) or {}
+
+        merged = {}
+        for ext_name, ext_cfg in normalize_extensions(profile.get("extensions")).items():
+            if ext_cfg is not None:
+                merged[ext_name] = ext_cfg
+
+        state_raw = state_cfg.get("extensions") if isinstance(state_cfg, dict) else None
+        for ext_name, ext_cfg in normalize_extensions(state_raw).items():
+            if ext_cfg is None:
+                merged.pop(ext_name, None)
+            elif ext_name in merged:
+                merged[ext_name] = {**merged[ext_name], **ext_cfg}
+            else:
+                merged[ext_name] = ext_cfg
+
+        instances = []
+        for ext_name, ext_cfg in merged.items():
+            entry = EXTENSION_REGISTRY.get(ext_name)
+            if entry:
+                instances.append(entry["extension_class"](ext_name, ext_cfg))
+        return instances
+
     def _inject_ids_inline(self, messages):
         """Prepend message IDs inline to each message's content when gc is available.
         This gives the agent direct, unambiguous references to messages by ID.
@@ -187,18 +297,52 @@ class Agent:
         for m in messages:
              if m.get("gc"):
                  continue
-             if m.get("id") and m.get("content"):
-                 m["content"] = f"[{m['id']}] {m['content']}"
+             mid = m.get("id")
+             content = m.get("content")
+             if not mid or not content:
+                 continue
+             if isinstance(content, list):
+                 injected = False
+                 for item in content:
+                     if isinstance(item, dict) and (item.get("type") == "text" or "text" in item) and isinstance(item.get("text"), str):
+                         item["text"] = f"[{mid}] {item['text']}"
+                         injected = True
+                         break
+                 if not injected:
+                     content.insert(0, {"type": "text", "text": f"[{mid}] "})
+             elif isinstance(content, str):
+                 m["content"] = f"[{mid}] {content}"
         return messages
 
     def __init__(self, ctx, agent_name="ask"):
         from rich.console import Console
         self.ctx = ctx
+        data_dir = getattr(ctx, "data_dir", None)
+        custom_agents_dir = getattr(ctx, "custom_agents_dir", None)
+        if custom_agents_dir is None and data_dir is not None:
+            custom_agents_dir = Path(data_dir) / "agents"
 
-        agent_file = ctx.base_dir / "agents" / f"{agent_name}.json"
-        if not agent_file.exists():
+        def _resolve_paths(name: str):
+            custom_dir = (Path(custom_agents_dir) / name) if custom_agents_dir else None
+            if custom_dir:
+                p_agent = custom_dir / "agent.json"
+                p_named = custom_dir / f"{name}.json"
+                custom_profile = p_agent if p_agent.exists() else (p_named if p_named.exists() else None)
+            else:
+                custom_profile = None
+            builtin_profile = ctx.base_dir / "agents" / f"{name}.json"
+            p_path = custom_profile if custom_profile is not None else builtin_profile
+
+            custom_states = (custom_dir / "states.json") if custom_dir else None
+            builtin_states = ctx.base_dir / "states" / name / "states.json"
+            s_path = custom_states if (custom_states and custom_states.exists()) else builtin_states
+            return p_path, s_path
+
+        profile_path, states_path = _resolve_paths(agent_name)
+        if not profile_path.exists():
             Console().print(f"[bold yellow]Warning: Agent profile '{agent_name}' not found. Falling back to 'ask'.[/bold yellow]")
             agent_name = "ask"
+            profile_path, states_path = _resolve_paths(agent_name)
 
         self.name = agent_name
         self.state_name = "none" # Default to 'none' for a fresh initialization
@@ -206,10 +350,13 @@ class Agent:
         self._turn_count = 0
         self._context_cache = {}
 
-        with open(ctx.base_dir / "agents" / f"{agent_name}.json") as f:
+        with open(profile_path) as f:
             self.profile = json.load(f)
-        with open(ctx.base_dir / "states" / agent_name / "states.json") as f:
-            self.states = json.load(f)
+        if states_path.exists():
+            with open(states_path) as f:
+                self.states = json.load(f)
+        else:
+            self.states = {}
 
         self.context = {}
         if self.ctx.active_routine:
@@ -223,6 +370,7 @@ class Agent:
 
         # Dynamic states: created at runtime by the agent
         self.dynamic_states = {}
+        self.tombstoned_states = {}
 
     def _resolve_model_meta(self) -> dict:
         """Best-effort model capability map (cached, offline-safe, no hot-path I/O).
@@ -271,6 +419,41 @@ class Agent:
         # 1. Deepcopy so we don't pollute internal_msgs permanently
         messages = copy.deepcopy(messages)
 
+        # Filter tombstoned/gc messages
+        active_msgs = [m for m in messages if not m.get("gc") and not m.get("tombstone")]
+
+        # Bidirectional Tool-Call Pairing Invariant (Prevents OpenAI 400 Bad Request)
+        live_parent_call_ids = {
+            tc.get("id") for m in active_msgs
+            if m.get("role") == "assistant" and "tool_calls" in m
+            for tc in m.get("tool_calls", []) if tc.get("id")
+        }
+        live_tool_resp_ids = {
+            m.get("tool_call_id") for m in active_msgs
+            if m.get("role") == "tool" and m.get("tool_call_id")
+        }
+        valid_call_ids = live_parent_call_ids & live_tool_resp_ids
+
+        paired_msgs = []
+        for m in active_msgs:
+            role = m.get("role")
+            if role == "assistant" and "tool_calls" in m:
+                valid_calls = [tc for tc in m["tool_calls"] if tc.get("id") in valid_call_ids]
+                if valid_calls:
+                    m["tool_calls"] = valid_calls
+                    paired_msgs.append(m)
+                elif m.get("content"):
+                    m.pop("tool_calls", None)
+                    paired_msgs.append(m)
+                # Drop assistant message if it has no content and all tool calls were orphaned
+            elif role == "tool":
+                if m.get("tool_call_id") in valid_call_ids:
+                    paired_msgs.append(m)
+            else:
+                paired_msgs.append(m)
+
+        messages = paired_msgs
+
         def _safe_format(text, ctx_data):
             def _repl(m):
                 k = m.group(1)
@@ -299,12 +482,63 @@ class Agent:
             tools_whitelist = [t for t in state_tools if t in agent_whitelist]
             state_prompt = templated_state.get("system_prompt", "")
 
+        # Turn the state's cognitive intent ("reasoning": none|low|medium|high) into a
+        # driver-agnostic GenerationSpec. The matched model profile is the sole authority
+        # for sampling (temperature, top_p, presence_penalty) and template kwargs; no
+        # per-state sampling value is passed to resolve(). Drivers serialize the spec in
+        # their own dialect, so no raw budget/intent key ever reaches an engine.
+        reasoning_intent = templated_state.get("reasoning", "none")
+        model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
+        custom_models_dir = getattr(self.ctx, "custom_models_dir", None) if self.ctx else None
+        spec = ModelResolver.resolve(
+            model_target=model_name,
+            reasoning_intent=reasoning_intent,
+            remaining_tokens=(self.ctx.get_token_budget() if getattr(self.ctx, "get_token_budget", None) else 2048),
+            safety_buffer=0,
+            model_meta=self._resolve_model_meta(),
+            custom_models_dir=custom_models_dir,
+        )
+        self._last_spec = spec
+
+        # Dynamic Block Projection: Filter blocks based on active state & TTL
+        projected = []
+        for m in messages:
+            if "blocks" in m and isinstance(m["blocks"], list):
+                is_tool = (m.get("role") == "tool")
+                visible_text = project_blocks_for_state(m["blocks"], self.state_name, is_tool_msg=is_tool)
+                reasoning_text = (
+                    project_reasoning_for_state(m["blocks"], self.state_name)
+                    if (m.get("role") == "assistant" and spec.supports_thinking)
+                    else ""
+                )
+                if not visible_text and not reasoning_text and not m.get("tool_calls") and not is_tool:
+                    continue
+                m["content"] = visible_text
+                if reasoning_text:
+                    m["reasoning_content"] = reasoning_text
+                else:
+                    m.pop("reasoning_content", None)
+            elif not spec.supports_thinking:
+                m.pop("reasoning_content", None)
+            projected.append(m)
+
+        messages = projected
+
+        active_extensions = self.get_active_extensions(templated_state)
+        ext_notes = [
+            note.strip()
+            for ext in active_extensions
+            if (note := ext.prompt_instructions(self, templated_state, tools_whitelist, interactive=interactive))
+            and note.strip()
+        ]
+        ext_section = ("### ACTIVE EXTENSIONS (Syntax & Tool Modifiers — NOT callable tools) ###\n" + "\n".join(ext_notes) + "\n\n") if ext_notes else ""
+
         # Inject instructions into the system message dynamically
         system_msg_index = next((i for i, m in enumerate(messages) if m["role"] == "system"), None)
         if system_msg_index is not None:
             # 2. Strip previous instructions BEFORE format_map to avoid KeyErrors from injected code/JSON
             raw_content = messages[system_msg_index]["content"]
-            clean_base_raw = raw_content.split("### STATE ARCHITECTURE")[0].strip()
+            clean_base_raw = raw_content.split("### STATE ARCHITECTURE")[0].split("### ACTIVE EXTENSIONS")[0].strip()
 
             # 3. Format safely on the clean template
             clean_base = _safe_format(clean_base_raw, fresh_ctx)
@@ -337,6 +571,7 @@ class Agent:
                 instructions = (f"\n\n### STATE ARCHITECTURE & CAPABILITIES ###\n"
                                 f"You operate using distinct compute states. You must use the 'set_state' tool to switch between them to access different tools.\n"
                                 f"{state_directory_str}\n\n"
+                                f"{ext_section}"
                                 f"### TOOL GLOSSARY ###\n"
                                 f"{tool_glossary_str}\n\n"
                                 f"[CURRENT COMPUTE STATE: {self.state_name.upper()}]\n"
@@ -346,7 +581,7 @@ class Agent:
                 messages[system_msg_index]["content"] = clean_base + "\n" + instructions
             else:
                 # If non-interactive, leave tools out of the prompt entirely
-                messages[system_msg_index]["content"] = clean_base
+                messages[system_msg_index]["content"] = (clean_base + "\n\n" + ext_section.rstrip()) if ext_section else clean_base
 
         tools = []
         if interactive:
@@ -371,28 +606,25 @@ class Agent:
                             "Include 'set_state' to allow transitions out of this state."
                         )
                         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
-                        profile = ModelResolver.get_profile(model_name)
+                        profile = ModelResolver.get_profile(model_name, custom_models_dir=custom_models_dir)
                         props["reasoning"]["enum"] = profile.get("options", {}).get("reasoning", ["none", "low", "medium", "high"])
+                        if self.dynamic_ttl_override_enabled():
+                            props["ttl_override"] = {
+                                "type": "object",
+                                "description": (
+                                    "Optional per-target TTL overrides active in this dynamic state. "
+                                    "Keys may be 'reasoning', 'tool_result' (catch-all), or toolkit tool names; "
+                                    "values may be integer >= 0 (0 expires immediately at turn end), null, or [ttl, priority]."
+                                ),
+                            }
+
+                    for ext in active_extensions:
+                        schema = ext.transform_tool_schema(name, schema, self, templated_state)
 
                     tools.append(schema)
 
         # Inject IDs inline into messages (for gc tool)
         messages = self._inject_ids_inline(messages)
-
-        # Turn the state's cognitive intent ("reasoning": none|low|medium|high) into a
-        # driver-agnostic GenerationSpec. The matched model profile is the sole authority
-        # for sampling (temperature, top_p, presence_penalty) and template kwargs; no
-        # per-state sampling value is passed to resolve(). Drivers serialize the spec in
-        # their own dialect, so no raw budget/intent key ever reaches an engine.
-        reasoning_intent = templated_state.get("reasoning", "none")
-        model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
-        spec = ModelResolver.resolve(
-            model_target=model_name,
-            reasoning_intent=reasoning_intent,
-            remaining_tokens=(self.ctx.get_token_budget() if getattr(self.ctx, "get_token_budget", None) else 2048),
-            safety_buffer=0,
-            model_meta=self._resolve_model_meta(),
-        )
 
         driver = getattr(self.ctx, "driver", None)
         if driver is not None:
@@ -413,6 +645,9 @@ class Agent:
         return payload
 
     async def transition_to(self, new_state: str, internal_msgs=None) -> tuple[bool, str]:
+        journal = getattr(self.ctx, "journal", None)
+        current_turn = getattr(self, "_turn_count", 0)
+
         # Check dynamic states first
         if new_state in self.dynamic_states:
             state_cfg = self.dynamic_states[new_state]
@@ -424,10 +659,19 @@ class Agent:
                 for eval_name in evaluators:
                     result = await dispatch_evaluator(self.ctx, eval_name, {"state": new_state}, self, internal_msgs)
                     if not result.passed:
+                        if journal:
+                            journal.record("STATE_TRANSITION_BLOCKED", {
+                                "from": self.state_name, "to": new_state, "evaluator": eval_name, "reason": result.reasoning, "turn": current_turn
+                            })
                         return False, f"Blocked by {eval_name}: {result.reasoning}"
 
+            old_state = self.state_name
             self._last_state = self.state_name
             self.state_name = new_state
+            if old_state != new_state:
+                expire_state_blocks(internal_msgs, old_state, include_scoped_tools=False)
+            if journal:
+                journal.record("STATE_TRANSITION", {"from": old_state, "to": new_state, "type": "dynamic", "turn": current_turn})
             return True, "OK"
 
         # Check static states
@@ -440,10 +684,19 @@ class Agent:
                 for eval_name in evaluators:
                     result = await dispatch_evaluator(self.ctx, eval_name, {"state": new_state}, self, internal_msgs)
                     if not result.passed:
+                        if journal:
+                            journal.record("STATE_TRANSITION_BLOCKED", {
+                                "from": self.state_name, "to": new_state, "evaluator": eval_name, "reason": result.reasoning, "turn": current_turn
+                            })
                         return False, f"Blocked by {eval_name}: {result.reasoning}"
 
+            old_state = self.state_name
             self._last_state = self.state_name
             self.state_name = new_state
+            if old_state != new_state:
+                expire_state_blocks(internal_msgs, old_state, include_scoped_tools=False)
+            if journal:
+                journal.record("STATE_TRANSITION", {"from": old_state, "to": new_state, "type": "static", "turn": current_turn})
             return True, "OK"
 
         return False, f"Invalid state '{new_state}'. Valid states: {', '.join(self.states.keys())} + dynamic states."

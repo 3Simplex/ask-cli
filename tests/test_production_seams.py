@@ -51,13 +51,19 @@ class ProductionSeamGates(unittest.TestCase):
     def setUp(self):
         # Force working-tree profile directory so checkout tests are immune to store shadowing
         self._orig_assets_dir = os.environ.get("ASK_ASSETS_DIR")
+        self._orig_custom_models = os.environ.get("ASK_CUSTOM_MODELS_DIR")
         os.environ["ASK_ASSETS_DIR"] = str(Path(__file__).resolve().parent.parent / "assets")
+        os.environ["ASK_CUSTOM_MODELS_DIR"] = ""
 
     def tearDown(self):
         if self._orig_assets_dir is not None:
             os.environ["ASK_ASSETS_DIR"] = self._orig_assets_dir
         else:
             os.environ.pop("ASK_ASSETS_DIR", None)
+        if self._orig_custom_models is not None:
+            os.environ["ASK_CUSTOM_MODELS_DIR"] = self._orig_custom_models
+        else:
+            os.environ.pop("ASK_CUSTOM_MODELS_DIR", None)
 
     # =========================================================================
     # SEAM 1: Turn-Loop & Dynamic Context Seam

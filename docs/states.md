@@ -1,6 +1,6 @@
 ---
 when_to_read: "Defining states, transitions, or gating a transition with an evaluator."
-related: ["agents.md", "evaluators.md"]
+related: ["agents.md", "evaluators.md", "extensions.md"]
 ---
 # States
 
@@ -49,3 +49,31 @@ state definition works across every backend.
   and should not be relied upon.
 - `context_providers`: optional per-state context (see `docs/context-providers.md`)
 - `evaluators`: optional list gating entry into this state (see `docs/evaluators.md`)
+- `extensions`: optional per-state extension overrides or opt-outs (e.g., `{"scratch": false}`; see `docs/extensions.md`)
+- `ttl_override`: optional per-state TTL overrides (`"reasoning"`, `"tool_result"` catch-all,
+  or specific tool names) using `int >= 0` (`0` expires immediately at end of turn),
+  `null` (keep forever), or `[ttl, priority]`. State entries default to priority `2`
+  (between extension=`1` and agent=`3`; lower priority integer wins). `"state_exit"` is
+  reserved for `<scratch>` only. Dynamic states may also supply `ttl_override` when
+  `"dynamic_states": {"ttl_override": true}` is enabled on the agent profile.
+  Active reasoning that is not preserved by the model profile expires immediately.
+
+## Model Profiles (`assets/models/*.json`)
+
+Model capabilities and delimiters are resolved declaratively via `ModelResolver`
+(`assets/core/models.py`), preferring user profiles in `~/.local/share/ask/models/`
+(overrideable via `custom_models_dir` in `config.json`) over built-in `assets/models/*.json`:
+
+- `tokens`: per-function delimiter pair-lists (`"reasoning"`, `"tool_call"`, `"scratch"`),
+  supporting multiple tag formats per function, dual-purpose single tokens
+  (`["<|tag|>", "<|tag|>"]`), or open-ended prefixes (`["<|tag|>", null]`).
+  - `scratch` uses the active model's `"scratch"` pairs (defaulting to `[["<scratch>", "</scratch>"]]`).
+  - If an unclosed reasoning block ends in a functional `tool_call`, `ask.py` closes the
+    reasoning block by appending its closing token (e.g. `</think>`) and extracts the
+    tool call(s) into `tool_calls`.
+- `tool_call_format`: fallback inner payload parser (`"auto"` | `"json"` | `"xml"`),
+  supporting JSON call objects/arrays and Qwen XML `<function=...><parameter=...>` blocks.
+- `multimodal`: per-modality toggles (`"image"`, `"video"`, `"audio"`) set to:
+  - `"on"`: always allowed without prompting
+  - `"off"`: blocked with an error
+  - `"auto"`: prompts the user once per session and persists the choice in the thread file

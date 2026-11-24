@@ -3,6 +3,7 @@
     "system_prompt": "You are in reflex mode. Respond instantly to clear, straightforward inputs. No reasoning or tool use is required. Provide a concise, direct answer.",
     "description": "Handle unambiguous inputs with instant, zero-reasoning responses. Skip analysis and output the direct answer immediately.",
     "allowed_tools": ["read", "search", "set_state"],
+    "extensions": {"scratch": false},
     "reasoning": "none"
   },
   "planning": {

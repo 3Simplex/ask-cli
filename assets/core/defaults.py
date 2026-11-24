@@ -28,6 +28,10 @@ DEFAULTS = {
     "active_provider": "",
     "default_evaluator": "security_watcher",
     "webhook_url": "",
+    "custom_agents_dir": "~/.local/share/ask/agents",
+    "custom_models_dir": "~/.local/share/ask/models",
+    "custom_routines_dir": "~/.local/share/ask/routines",
+    "threads_dir": "~/.local/share/ask/threads",
 }
 
 # Deliberately absent: "providers" is a container, not a scalar default.

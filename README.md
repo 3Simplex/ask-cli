@@ -48,24 +48,31 @@ ask -ap freetoken -stop                # Stop running daemon
 # Approve tools using --auto with security evaluator permission gate.
 ask --auto -i -a dev -c repo-status-report "Show me the git status and report changes."
 
+# Attach multimodal media (images, video, audio — repeatable)
+ask -m screenshot.png "What error is shown here?"
+
 ## Architecture
 
 ```
 ask-cli/
 ├── ask.py                        # CLI entry point
 ├── oobe.py                       # First-run setup wizard (OOBE)
+├── docs/                         # Documentation (start at docs/index.md)
+├── tests/                        # Offline unittest suite
 ├── assets/
-│   ├── agent.py                  # Core Agent class (state machine + context resolution)
-│   ├── context.py                # Runtime context, security watcher, rate limiting
-│   ├── core/registry.py               # Tool registration system (@ask_tool decorator)
+│   ├── agent.py                  # Core Agent class (state machine, TTL overrides, context)
+│   ├── context.py                # Runtime context, media permissions, rate limiting
+│   ├── core/                     # Blocks, defaults, eval runner, journal, media, models, registry
 │   ├── agents/                   # Agent profiles (JSON)
 │   │   ├── ask.json              # Agent State Kit (demo agent) ← default
 │   │   ├── linux.json            # Linux CLI assistant
 │   │   └── dev.json              # Software development agent
-│   ├── docs/                     # Documentation
-│   │   └── developer-guide.md
-│   ├── skills/                   # Skill expansion
-│   │   └── nix-guide.md
+│   ├── apis/                     # API drivers (OpenAI-compatible, Gemini, llama-cpp, freetoken)
+│   ├── evaluators/               # Pluggable evaluators (security_watcher, state_guard, gold_star_eval)
+│   ├── extensions/               # Turn/tool extensions (scratch, scope_to_states, ttl)
+│   ├── hooks/                    # Post-evaluation hooks (webhook_notify)
+│   ├── models/                   # Declarative model profiles (tokens, multimodal, sampling)
+│   ├── routines/                 # Built-in markdown routines
 │   ├── states/                   # State definitions per agent
 │   │   ├── ask/
 │   │   │   └── states.json
@@ -73,17 +80,6 @@ ask-cli/
 │   │   │   └── states.json
 │   │   └── dev/
 │   │       └── states.json
-│   └── tools/                    # Tool implementations
-│       ├── run.py                # Shell command execution (with security watcher)
-│       ├── read.py               # File/URL reading
-│       ├── search.py             # DuckDuckGo search (rate-limited)
-│       ├── gc.py                 # Context garbage collection
-│       └── set_state.py          # State transitions
+│   └── tools/                    # Tool implementations (run, read, search, gc, *_state)
 └── default.nix                   # Nix flake build
 ```
-
-## See Also
-
-- **`AGENTS.md`** — instructions for coding agents working on this repo.
-- **`docs/`** — per-feature documentation; start at `docs/index.md`.
-- **Developer Guide** — retired to a redirect; all content now lives in `docs/`.

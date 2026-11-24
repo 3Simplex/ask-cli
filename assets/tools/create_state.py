@@ -4,8 +4,9 @@ Allows the agent to define task-specific states at runtime with custom
 context_providers, allowed_tools, system_prompt, and cognitive reasoning intent.
 """
 
+from assets.core.blocks import expire_state_blocks
 from assets.core.registry import ask_tool
-from assets.core.validation import validate_context_providers
+from assets.core.validation import validate_context_providers, parse_ttl_override_entry
 
 @ask_tool(
     name="create_state",
@@ -13,7 +14,7 @@ from assets.core.validation import validate_context_providers
     schema_properties={
         "name": {
             "type": "string",
-            "description": "Name of the new state. A good name is concise and describes the state's specific purpose."
+            "description": "Name of the new state. A good name is concise and describes the state's specific purpose. An existing dynamic state with the same name will be overwritten."
         },
         "allowed_tools": {
             "type": "array",
@@ -27,9 +28,9 @@ from assets.core.validation import validate_context_providers
         "context_providers": {
             "type": "object",
             "description": "Variables injected into this state's system_prompt at runtime. Each provider can be:\n"
-                        "- Shell command: {\"command\": \"shell cmd\", \"refresh\": \"always|<dynamic_state_name>\", \"cache_ttl\": <sec>}\n"
+                        "- Shell command: {\"command\": \"shell cmd\", \"refresh\": \"always|state_change\", \"cache_ttl\": <sec>}\n"
                         "- HTTP API: {\"type\": \"api\", \"url\": \"https://...\", \"method\": \"GET\", \"cache_ttl\": <sec>}\n"
-                        "Note: Shell commands run in CWD. Fast-changing data should use 'always'; static references should use cache_ttl or state entry."
+                        "Note: Shell commands run in CWD. Fast-changing data should use 'always'; static references should use 'state_change'; Optionally include a time based refresh cache_ttl."
         },
         "reasoning": {
             "type": "string",
@@ -75,8 +76,38 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
         "description": args.get("description", ""),
     }
 
+    ttl_note = ""
+    raw_ttl_override = args.get("ttl_override")
+    if raw_ttl_override is not None:
+        if not getattr(agent, "dynamic_ttl_override_enabled", lambda: False)():
+            ttl_note = "Note: ttl_override was ignored because dynamic_states.ttl_override is disabled on this agent profile."
+        elif not isinstance(raw_ttl_override, dict):
+            ttl_note = (
+                f"Note: ttl_override arrived as {type(raw_ttl_override).__name__} and was ignored."
+            )
+        else:
+            clean_ttl = {}
+            for k, v in raw_ttl_override.items():
+                if not isinstance(k, str) or not k:
+                    continue
+                ttl_val, prio = parse_ttl_override_entry(v, default_priority=2)
+                if isinstance(v, (list, tuple, dict)):
+                    clean_ttl[k] = [ttl_val, prio]
+                else:
+                    clean_ttl[k] = ttl_val
+            state_config["ttl_override"] = clean_ttl
+
+    if name in agent.dynamic_states:
+        expire_state_blocks(internal_msgs, name, include_scoped_tools=True)
+
     # Store it in dynamic states
     agent.dynamic_states[name] = state_config
+
+    journal = getattr(ctx, "journal", None)
+    if journal:
+        journal.record("DYNAMIC_STATE_CREATED", {
+            "name": name, "allowed_tools": state_config["allowed_tools"], "reasoning": state_config["reasoning"], "turn": getattr(agent, "_turn_count", 0)
+        })
 
     return (
         f"SUCCESS: Created dynamic state '{name}'.\n"
@@ -84,4 +115,5 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
         f"  Reasoning: {state_config['reasoning']}\n"
         f"  Description: {state_config['description']}"
         + (f"\n  {providers_note}" if providers_note else "")
+        + (f"\n  {ttl_note}" if ttl_note else "")
     )

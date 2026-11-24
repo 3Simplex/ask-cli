@@ -1,0 +1,58 @@
+---
+when_to_read: "Adding or configuring optional turn/tool extensions in assets/extensions/ or agent/state profiles."
+related: ["agents.md", "states.md", "tools.md"]
+---
+# Extensions
+
+Extensions are optional turn-lifecycle and cross-cutting tool plugins registered
+via `@ask_extension` in `assets/extensions/` (auto-discovered on startup).
+
+Unlike `@ask_tool` (JSON tool calls) or `@ask_evaluator` (gates), extensions
+hook into prompt instructions, tool schema augmentation, tool execution
+middleware (`wrap_tool_call`), assistant reply parsing, and console display.
+
+## Declaring Extensions in Profiles
+
+Declare `"extensions"` in `assets/agents/<name>.json` and optionally override or
+disable (`false`) per state in `assets/states/<name>/states.json`:
+
+```json
+{
+  "extensions": {
+    "scratch": {},
+    "scope_to_states": {
+      "tools": ["run", "read", "search"]
+    },
+    "ttl": {
+      "tools": []
+    }
+  }
+}
+```
+
+- **List shorthand:** `"extensions": ["scratch"]` enables extensions with empty `{}` config.
+- **State override:** State config merges over agent config; `"scratch": false` disables it in that state.
+- **Tool targeting (`BaseToolExtension`):** `"tools"` accepts a list of tool names or `"*"` (with optional `"exclude"`).
+  Built-in agent profiles ship with `"ttl": {"tools": []}` (disabled by default; enable in custom agent overrides as needed).
+
+## Block Lifecycles
+
+Extensions persist per-message state inside `msg["blocks"]` (`assets/core/blocks.py`):
+
+- **`scratch`:** Inline `<scratch>...</scratch>` tags are stripped from console display (`format_display`), kept visible only in `origin_state`, and permanently expired (`expired: true`) when leaving that state or when a dynamic state is deleted or overwritten (`create_state`).
+- **`scope_to_states`:** Adds an optional `scope_to_states` list parameter to targeted tools. Outside listed states, tool messages stay paired in history as `[Output deferred to state: <states>]`; deleting or overwriting a dynamic state prunes that state from `states` (expiring the block if none remain).
+- **`ttl`:** Adds an optional integer `ttl >= 0` parameter to targeted tools (`0` expires immediately at turn end; `N >= 1` counts down only on visible turns and pauses while deferred by `scope_to_states`). Explicit extension `ttl` defaults to priority `1` (winning over unprioritized state/agent `ttl_override` rules).
+
+## Creating an Extension
+
+Subclass `BaseExtension` or `BaseToolExtension` from `assets.extensions.base`
+and decorate with `@ask_extension(name=..., description=...)`.
+
+<!-- BEGIN GENERATED: extensions — do not edit, produced by generate_docs.py -->
+
+| Extension | Purpose |
+| --- | --- |
+| scope_to_states | Adds optional scope_to_states parameter to targeted tools so outputs are deferred outside listed states. |
+| scratch | Ephemeral <scratch>...</scratch> working memory scoped to the current state and hidden from user output. |
+| ttl | Adds optional ttl parameter to targeted tools so outputs expire after N turns. |
+<!-- END GENERATED -->

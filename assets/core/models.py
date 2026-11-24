@@ -3,10 +3,11 @@
 import os
 import re
 import json
+import uuid
 import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 
 @dataclass
@@ -20,6 +21,9 @@ class GenerationSpec:
     reasoning_effort: str = "none"
     template_kwargs: Dict[str, Any] = field(default_factory=dict)
     presence_penalty: Optional[float] = None
+    tokens: Dict[str, List[Tuple[str, Optional[str]]]] = field(default_factory=dict)
+    tool_call_format: str = "auto"
+    multimodal: Dict[str, str] = field(default_factory=dict)
 
 
 class ModelResolver:
@@ -31,26 +35,62 @@ class ModelResolver:
             return Path(path) / "models"
         return Path(__file__).parent.parent / "models"
 
+    @staticmethod
+    def _get_user_profiles_dir(custom_models_dir: Optional[Path] = None) -> Optional[Path]:
+        if custom_models_dir is not None:
+            return Path(os.path.expanduser(str(custom_models_dir)))
+        env_dir = os.environ.get("ASK_CUSTOM_MODELS_DIR")
+        if env_dir is not None:
+            return Path(os.path.expanduser(env_dir)) if env_dir.strip() else None
+        cfg_path = Path.home() / ".local" / "share" / "ask" / "config.json"
+        if cfg_path.exists():
+            try:
+                cfg = json.loads(cfg_path.read_text())
+                raw = cfg.get("custom_models_dir")
+                if isinstance(raw, str) and raw.strip():
+                    return Path(os.path.expanduser(raw.strip()))
+            except Exception:
+                pass
+        return Path.home() / ".local" / "share" / "ask" / "models"
+
     @classmethod
-    def load_profiles(cls) -> List[Dict[str, Any]]:
-        """Load all declarative profiles from assets/models/."""
-        profiles = []
+    def load_profiles(cls, custom_models_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+        """Load profiles, preferring custom user directory over built-in assets/models/."""
+        profiles: List[Dict[str, Any]] = []
+        seen_names = set()
+
+        u_dir = cls._get_user_profiles_dir(custom_models_dir)
+        if u_dir and u_dir.exists():
+            for f in sorted(u_dir.glob("*.json")):
+                try:
+                    prof = json.loads(f.read_text())
+                    name = prof.get("name") or f.stem
+                    prof.setdefault("name", name)
+                    profiles.append(prof)
+                    seen_names.add(name)
+                except Exception:
+                    pass
+
         p_dir = cls._get_profiles_dir()
         if p_dir.exists():
             for f in sorted(p_dir.glob("*.json")):
                 try:
-                    profiles.append(json.loads(f.read_text()))
+                    prof = json.loads(f.read_text())
+                    name = prof.get("name") or f.stem
+                    if name in seen_names:
+                        continue
+                    profiles.append(prof)
                 except Exception:
                     pass
         return profiles
 
     @classmethod
-    def get_profile(cls, model_name: str) -> Dict[str, Any]:
+    def get_profile(cls, model_name: str, custom_models_dir: Optional[Path] = None) -> Dict[str, Any]:
         """Match a model name against profile patterns, falling back to default.json."""
-        profiles = cls.load_profiles()
+        profiles = cls.load_profiles(custom_models_dir=custom_models_dir)
         model_clean = (model_name or "").lower()
 
-        # 1. Match specific profiles first
+        # 1. Match specific profiles first (custom profiles precede built-ins in list)
         for prof in profiles:
             if prof.get("name") == "default":
                 continue
@@ -101,6 +141,336 @@ class ModelResolver:
             except (TypeError, ValueError):
                 continue
         return merged
+
+    @staticmethod
+    def normalize_token_pairs(raw: Any) -> List[Tuple[str, Optional[str]]]:
+        """Normalize a token definition into a list of (start, end) delimiter pairs.
+
+        Supports:
+        - Pair-lists: [["<think>", "</think>"], ["<|t|>", "<|t|>"], ["<p>", None]]
+        - Flat pair: ["<think>", "</think>"] or ["<p>", None]
+        - Single dual-purpose token: "<|scratch|>" or ["<|scratch|>"]
+        - Dict entries: [{"start": "<a>", "end": "</a>"}]
+        """
+        if not raw:
+            return []
+        if isinstance(raw, str):
+            return [(raw, raw)]
+        if isinstance(raw, dict):
+            start = raw.get("start")
+            if not isinstance(start, str) or not start:
+                return []
+            end = raw.get("end", start) if "end" in raw else start
+            if end is not None and not isinstance(end, str):
+                end = None
+            return [(start, end)]
+        if not isinstance(raw, (list, tuple)):
+            return []
+        if len(raw) == 2 and isinstance(raw[0], str) and (raw[1] is None or isinstance(raw[1], str)):
+            return [(raw[0], raw[1])] if raw[0] else []
+
+        pairs: List[Tuple[str, Optional[str]]] = []
+        for item in raw:
+            if isinstance(item, str):
+                if item:
+                    pairs.append((item, item))
+            elif isinstance(item, dict):
+                start = item.get("start")
+                if isinstance(start, str) and start:
+                    end = item.get("end", start) if "end" in item else start
+                    if end is not None and not isinstance(end, str):
+                        end = None
+                    pairs.append((start, end))
+            elif isinstance(item, (list, tuple)) and item:
+                start = item[0]
+                if not isinstance(start, str) or not start:
+                    continue
+                if len(item) == 1:
+                    pairs.append((start, start))
+                else:
+                    end = item[1]
+                    if end is not None and not isinstance(end, str):
+                        end = None
+                    pairs.append((start, end))
+        return pairs
+
+    @classmethod
+    def get_tokens(
+        cls,
+        model_name: str,
+        function: str,
+        default: Any = None,
+        custom_models_dir: Optional[Path] = None,
+    ) -> List[Tuple[str, Optional[str]]]:
+        """Return normalized delimiter pair-list for a named function on model_name."""
+        profile = cls.get_profile(model_name, custom_models_dir=custom_models_dir)
+        tokens_cfg = profile.get("tokens")
+        if isinstance(tokens_cfg, dict) and function in tokens_cfg:
+            return cls.normalize_token_pairs(tokens_cfg[function])
+        if default is not None:
+            return cls.normalize_token_pairs(default)
+        return []
+
+    @classmethod
+    def get_all_tokens(cls, model_name: str, custom_models_dir: Optional[Path] = None) -> Dict[str, List[Tuple[str, Optional[str]]]]:
+        """Return all per-function token pair-lists declared by the matched model profile."""
+        profile = cls.get_profile(model_name, custom_models_dir=custom_models_dir)
+        tokens_cfg = profile.get("tokens")
+        if not isinstance(tokens_cfg, dict):
+            return {}
+        return {
+            k: cls.normalize_token_pairs(v)
+            for k, v in tokens_cfg.items()
+            if isinstance(k, str) and k
+        }
+
+    @classmethod
+    def get_multimodal_modes(cls, model_name: str, custom_models_dir: Optional[Path] = None) -> Dict[str, str]:
+        """Return normalized per-modality toggles ('on' | 'off' | 'auto')."""
+        profile = cls.get_profile(model_name, custom_models_dir=custom_models_dir)
+        raw = profile.get("multimodal")
+        modes: Dict[str, str] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                if not isinstance(k, str) or not k:
+                    continue
+                mode = str(v).strip().lower()
+                modes[k] = mode if mode in ("on", "off", "auto") else "auto"
+        return modes
+
+    @classmethod
+    def get_multimodal_mode(cls, model_name: str, media_type: str, custom_models_dir: Optional[Path] = None) -> str:
+        return cls.get_multimodal_modes(model_name, custom_models_dir=custom_models_dir).get(media_type, "auto")
+
+    @staticmethod
+    def iter_token_spans(
+        text: str,
+        pairs: List[Tuple[str, Optional[str]]],
+        case_insensitive: bool = False,
+    ) -> List[Tuple[int, int, str]]:
+        """Find non-overlapping delimiter spans in document order: (start, end, inner_text)."""
+        if not text or not pairs:
+            return []
+        indexed = [(idx, start, end) for idx, (start, end) in enumerate(pairs) if start]
+        if not indexed:
+            return []
+        indexed.sort(key=lambda item: (-len(item[1]), item[0]))
+        branches = []
+        for idx, start, end in indexed:
+            if end is None:
+                branches.append(rf"{re.escape(start)}(?P<g_{idx}>.*)")
+            else:
+                branches.append(rf"{re.escape(start)}(?P<g_{idx}>.*?){re.escape(end)}")
+        flags = re.DOTALL | (re.IGNORECASE if case_insensitive else 0)
+        pattern = re.compile("|".join(branches), flags)
+        spans: List[Tuple[int, int, str]] = []
+        for m in pattern.finditer(text):
+            inner = ""
+            for k, v in m.groupdict().items():
+                if v is not None:
+                    inner = v
+                    break
+            spans.append((m.start(), m.end(), inner))
+        return spans
+
+    @classmethod
+    def extract_token_spans(
+        cls,
+        text: str,
+        pairs: List[Tuple[str, Optional[str]]],
+        case_insensitive: bool = False,
+    ) -> Tuple[str, List[str]]:
+        """Strip matched delimiter spans from text and return (cleaned_text, extracted_inners)."""
+        spans = cls.iter_token_spans(text, pairs, case_insensitive=case_insensitive)
+        if not spans:
+            return text, []
+        parts: List[str] = []
+        extracted: List[str] = []
+        last_idx = 0
+        for start, end, inner in spans:
+            if start > last_idx:
+                parts.append(text[last_idx:start])
+            extracted.append(inner)
+            last_idx = end
+        if last_idx < len(text):
+            parts.append(text[last_idx:])
+        return "".join(parts), extracted
+
+    @staticmethod
+    def _parse_single_tool_call_payload(inner: str, fmt: str = "auto") -> List[Tuple[str, Dict[str, Any]]]:
+        """Parse inner payload of a tool_call delimiter block into [(name, args_dict)]."""
+        body = (inner or "").strip()
+        if not body:
+            return []
+        fence = re.match(r"^```(?:json|xml)?\s*(.*?)\s*```$", body, re.DOTALL | re.IGNORECASE)
+        if fence:
+            body = fence.group(1).strip()
+
+        def _from_json_obj(obj: Any) -> Optional[Tuple[str, Dict[str, Any]]]:
+            if not isinstance(obj, dict):
+                return None
+            name = obj.get("name")
+            if not isinstance(name, str) or not name.strip():
+                return None
+            raw_args = obj["arguments"] if "arguments" in obj else obj.get("parameters", {})
+            if isinstance(raw_args, str):
+                try:
+                    raw_args = json.loads(raw_args)
+                except Exception:
+                    raw_args = {}
+            if not isinstance(raw_args, dict):
+                raw_args = {}
+            return name.strip(), raw_args
+
+        if fmt in ("auto", "json"):
+            try:
+                parsed = json.loads(body)
+                if isinstance(parsed, dict):
+                    call = _from_json_obj(parsed)
+                    if call:
+                        return [call]
+                elif isinstance(parsed, list):
+                    calls = [c for item in parsed if (c := _from_json_obj(item)) is not None]
+                    if calls:
+                        return calls
+            except Exception:
+                pass
+
+        if fmt in ("auto", "xml"):
+            fn_pattern = re.compile(
+                r'''<function(?:=([^\s>]+)|\s+name=["']([^"']+)["'])>(.*?)</function>''',
+                re.DOTALL | re.IGNORECASE,
+            )
+            param_pattern = re.compile(
+                r'''<parameter(?:=([^\s>]+)|\s+name=["']([^"']+)["'])>(.*?)</parameter>''',
+                re.DOTALL | re.IGNORECASE,
+            )
+            xml_calls: List[Tuple[str, Dict[str, Any]]] = []
+            for fn_m in fn_pattern.finditer(body):
+                fn_name = (fn_m.group(1) or fn_m.group(2) or "").strip()
+                if not fn_name:
+                    continue
+                params: Dict[str, Any] = {}
+                for p_m in param_pattern.finditer(fn_m.group(3)):
+                    p_name = (p_m.group(1) or p_m.group(2) or "").strip()
+                    if not p_name:
+                        continue
+                    val = p_m.group(3)
+                    if val.startswith("\r\n"):
+                        val = val[2:]
+                    elif val.startswith("\n"):
+                        val = val[1:]
+                    if val.endswith("\r\n"):
+                        val = val[:-2]
+                    elif val.endswith("\n"):
+                        val = val[:-1]
+                    stripped = val.strip()
+                    parsed_val: Any = val
+                    if stripped and (
+                        stripped.startswith(("{", "["))
+                        or stripped in ("true", "false", "null")
+                        or re.fullmatch(r"-?\d+(?:\.\d+)?", stripped)
+                    ):
+                        try:
+                            parsed_val = json.loads(stripped)
+                        except Exception:
+                            parsed_val = val
+                    params[p_name] = parsed_val
+                xml_calls.append((fn_name, params))
+            if xml_calls:
+                return xml_calls
+
+        return []
+
+    @classmethod
+    def parse_tool_calls(
+        cls,
+        text: str,
+        pairs: List[Tuple[str, Optional[str]]],
+        fmt: str = "auto",
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """Extract fallback tool calls wrapped in delimiter pairs into OpenAI tool_calls dicts."""
+        spans = cls.iter_token_spans(text, pairs, case_insensitive=False)
+        if not spans:
+            return text, []
+        parts: List[str] = []
+        parsed_calls: List[Dict[str, Any]] = []
+        last_idx = 0
+        removed_any = False
+        for start, end, inner in spans:
+            calls = cls._parse_single_tool_call_payload(inner, fmt=fmt)
+            if calls:
+                if start > last_idx:
+                    parts.append(text[last_idx:start])
+                for fn_name, args_dict in calls:
+                    parsed_calls.append({
+                        "id": f"call_{uuid.uuid4().hex[:6]}",
+                        "type": "function",
+                        "function": {
+                            "name": fn_name,
+                            "arguments": json.dumps(args_dict),
+                        },
+                    })
+                last_idx = end
+                removed_any = True
+        if not removed_any:
+            return text, []
+        if last_idx < len(text):
+            parts.append(text[last_idx:])
+        return "".join(parts).strip(), parsed_calls
+
+    @classmethod
+    def extract_trailing_tool_calls_from_reasoning(
+        cls,
+        reasoning_text: str,
+        tool_pairs: List[Tuple[str, Optional[str]]],
+        reasoning_pairs: List[Tuple[str, Optional[str]]],
+        fmt: str = "auto",
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """If an unclosed reasoning block ends in functional tool call(s), split them out
+        and append the closing reasoning token to the reasoning content."""
+        if not reasoning_text or not tool_pairs:
+            return reasoning_text, []
+        trimmed = reasoning_text.rstrip()
+        spans = cls.iter_token_spans(trimmed, tool_pairs, case_insensitive=False)
+        if not spans:
+            return reasoning_text, []
+
+        # Require the reasoning text to end in functional tool call(s) (no trailing prose)
+        cursor = len(trimmed)
+        trailing_spans: List[Tuple[int, int, List[Tuple[str, Dict[str, Any]]]]] = []
+        for start, end, inner in reversed(spans):
+            if trimmed[end:cursor].strip():
+                break
+            calls = cls._parse_single_tool_call_payload(inner, fmt=fmt)
+            if not calls:
+                break
+            trailing_spans.append((start, end, calls))
+            cursor = start
+
+        if not trailing_spans:
+            return reasoning_text, []
+
+        trailing_spans.reverse()
+        parsed_calls: List[Dict[str, Any]] = []
+        for _, _, calls in trailing_spans:
+            for fn_name, args_dict in calls:
+                parsed_calls.append({
+                    "id": f"call_{uuid.uuid4().hex[:6]}",
+                    "type": "function",
+                    "function": {
+                        "name": fn_name,
+                        "arguments": json.dumps(args_dict),
+                    },
+                })
+
+        prefix = trimmed[:trailing_spans[0][0]].rstrip()
+        close_tok = next((end for _, end in (reasoning_pairs or []) if end), "")
+        if close_tok and not prefix.endswith(close_tok):
+            closed_reasoning = f"{prefix}\n{close_tok}" if prefix else close_tok
+        else:
+            closed_reasoning = prefix
+        return closed_reasoning, parsed_calls
 
     @staticmethod
     def inspect(model_dir: Path) -> Dict[str, Any]:
@@ -157,6 +527,7 @@ class ModelResolver:
         remaining_tokens: int = 2048,
         safety_buffer: int = 1000,
         model_meta: Optional[Dict[str, Any]] = None,
+        custom_models_dir: Optional[Path] = None,
     ) -> GenerationSpec:
         """Resolve a model profile and cognitive intent into a GenerationSpec."""
         if isinstance(model_target, dict):
@@ -166,7 +537,7 @@ class ModelResolver:
             model_name = str(model_target or "")
             meta = model_meta or {}
 
-        profile = cls.get_profile(model_name)
+        profile = cls.get_profile(model_name, custom_models_dir=custom_models_dir)
         intent = reasoning_intent or "none"
         max_tokens = max(256, int(remaining_tokens) - int(safety_buffer))
 
@@ -211,6 +582,15 @@ class ModelResolver:
                     template_kwargs = {"enable_thinking": False}
             presence_penalty = s_cfg.get("presence_penalty")
 
+        raw_tokens = profile.get("tokens")
+        tokens = (
+            {k: cls.normalize_token_pairs(v) for k, v in raw_tokens.items() if isinstance(k, str) and k}
+            if isinstance(raw_tokens, dict)
+            else {}
+        )
+        tool_call_format = str(profile.get("tool_call_format", "auto") or "auto")
+        multimodal = cls.get_multimodal_modes(model_name, custom_models_dir=custom_models_dir)
+
         return GenerationSpec(
             temperature=s_cfg.get("temperature", 0.7),
             top_p=s_cfg.get("top_p", 0.95),
@@ -220,4 +600,7 @@ class ModelResolver:
             reasoning_effort=reasoning_effort,
             template_kwargs=template_kwargs,
             presence_penalty=presence_penalty,
+            tokens=tokens,
+            tool_call_format=tool_call_format,
+            multimodal=multimodal,
         )

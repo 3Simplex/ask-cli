@@ -3,6 +3,7 @@
     "description": "Use when no other state is needed.",
     "system_prompt": "Communicate with the user.",
     "allowed_tools": ["set_state"],
+    "extensions": {"scratch": false},
     "reasoning": "none"
   },
   "planning": {
@@ -28,6 +29,7 @@
     "system_prompt": "Only use tools while in this state. Either use the 'gc' tool on stale and irrelevant messages or get out using 'set_state'.",
     "allowed_tools": ["gc", "set_state"],
     "evaluators": ["state_guard"],
+    "extensions": {"scratch": false},
     "reasoning": "none"
   }
 }

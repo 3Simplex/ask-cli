@@ -172,19 +172,26 @@ def setup() -> None:
             pass
 
     config = {
+        **existing_config,
         "providers": providers,
         "active_provider": active_provider or list(providers.keys())[0],
         "timeout": defaults.get(existing_config, "timeout"),
         "max_turns": defaults.get(existing_config, "max_turns"),
-        "max_result_chars": defaults.DEFAULTS["max_result_chars"],
-        "auto_approve_default": defaults.DEFAULTS["auto_approve_default"],
-        "use_sandbox_default": defaults.DEFAULTS["use_sandbox_default"],
-        "search_rate_limit": defaults.DEFAULTS["search_rate_limit"],
-        "search_rate_delay": defaults.DEFAULTS["search_rate_delay"],
-        "search_max_concurrent": defaults.DEFAULTS["search_max_concurrent"],
-        "search_retry_count": defaults.DEFAULTS["search_retry_count"],
-        "search_retry_base_delay": defaults.DEFAULTS["search_retry_base_delay"],
-        "search_timeout": defaults.DEFAULTS["search_timeout"],
+        "max_result_chars": defaults.get(existing_config, "max_result_chars"),
+        "auto_approve_default": defaults.get(existing_config, "auto_approve_default"),
+        "use_sandbox_default": defaults.get(existing_config, "use_sandbox_default"),
+        "search_rate_limit": defaults.get(existing_config, "search_rate_limit"),
+        "search_rate_delay": defaults.get(existing_config, "search_rate_delay"),
+        "search_max_concurrent": defaults.get(existing_config, "search_max_concurrent"),
+        "search_retry_count": defaults.get(existing_config, "search_retry_count"),
+        "search_retry_base_delay": defaults.get(existing_config, "search_retry_base_delay"),
+        "search_timeout": defaults.get(existing_config, "search_timeout"),
+        "default_evaluator": defaults.get(existing_config, "default_evaluator"),
+        "webhook_url": defaults.get(existing_config, "webhook_url"),
+        "custom_agents_dir": defaults.get(existing_config, "custom_agents_dir"),
+        "custom_models_dir": defaults.get(existing_config, "custom_models_dir"),
+        "custom_routines_dir": defaults.get(existing_config, "custom_routines_dir"),
+        "threads_dir": defaults.get(existing_config, "threads_dir"),
     }
 
     config_path.parent.mkdir(parents=True, exist_ok=True)

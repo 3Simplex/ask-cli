@@ -13,8 +13,13 @@ console = Console()
 
 @ask_tool(
     name="run",
-    description="Execute a Linux command.",
-    schema_properties={"command": {"type": "string"}}
+    description="Execute a shell command.",
+    schema_properties={
+        "command": {
+            "type": "string",
+            "description": "The shell command to execute."
+        }
+    }
 )
 async def run_handler(ctx, agent, args, internal_msgs=None):
     cmd = args.get("command", "")

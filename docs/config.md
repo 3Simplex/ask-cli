@@ -41,6 +41,10 @@ literals for these keys.
 | `active_provider` | `""` | Default provider selection |
 | `default_evaluator` | `security_watcher` | Evaluator gating `run` |
 | `webhook_url` | `""` | Discord webhook URL for `webhook_notify` |
+| `custom_agents_dir` | `~/.local/share/ask/agents` | Custom per-agent overrides directory |
+| `custom_models_dir` | `~/.local/share/ask/models` | Custom model profiles directory |
+| `custom_routines_dir` | `~/.local/share/ask/routines` | Custom markdown routines directory |
+| `threads_dir` | `~/.local/share/ask/threads` | Session threads & journals directory |
 | `providers` | `{}` | Provider map (see `docs/providers.md`) |
 
 ### Per-evaluator overrides (`evaluators.<name>.*`)
@@ -92,4 +96,8 @@ onto the global value.
 | active_provider | "" |
 | default_evaluator | security_watcher |
 | webhook_url | "" |
+| custom_agents_dir | ~/.local/share/ask/agents |
+| custom_models_dir | ~/.local/share/ask/models |
+| custom_routines_dir | ~/.local/share/ask/routines |
+| threads_dir | ~/.local/share/ask/threads |
 <!-- END GENERATED -->

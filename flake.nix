@@ -24,5 +24,9 @@
           program = "${self.packages.${system}.default}/bin/ask";
         };
       });
+
+      checks = forAllSystems (system: {
+        default = self.packages.${system}.ask-cli;
+      });
     };
 }

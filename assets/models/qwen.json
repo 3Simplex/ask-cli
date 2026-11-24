@@ -15,6 +15,17 @@
     "medium": "medium",
     "high": "xhigh"
   },
+  "tokens": {
+    "reasoning": [["<think>", "</think>"]],
+    "tool_call": [["<tool_call>", "</tool_call>"]],
+    "scratch": [["<scratch>", "</scratch>"]]
+  },
+  "tool_call_format": "auto",
+  "multimodal": {
+    "image": "auto",
+    "video": "auto",
+    "audio": "off"
+  },
   "sampling": {
     "none": { "temperature": 0.7, "top_p": 0.80, "presence_penalty": 1.5 },
     "thinking": { "temperature": 1.0, "top_p": 0.95 }

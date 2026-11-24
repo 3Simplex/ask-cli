@@ -6,6 +6,8 @@ import time
 import requests
 from datetime import datetime
 from assets.core import defaults
+from assets.core.media import content_char_estimate
+from assets.core.models import ModelResolver
 from pathlib import Path
 from rich.console import Console
 
@@ -69,8 +71,12 @@ class AskContext:
             self.config = json.load(f)
 
         # ── directories and locks ──
-        self.threads_dir = self.data_dir / "threads"
+        self.threads_dir = Path(os.path.expanduser(defaults.get(self.config, "threads_dir")))
         self.threads_dir.mkdir(parents=True, exist_ok=True)
+        self.custom_agents_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_agents_dir")))
+        self.custom_models_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_models_dir")))
+        self.custom_routines_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_routines_dir")))
+        self.media_permissions: dict[str, bool] = {}
         self.audit_dir = self.data_dir / "security_audit"
         self.audit_dir.mkdir(parents=True, exist_ok=True)
 
@@ -125,12 +131,30 @@ class AskContext:
         except Exception as e:
             console.print(f"[dim yellow]⚠ Could not detect context limit: {e}[/dim yellow]")
 
-    async def measure_tokens(self, messages: list) -> int:
+    async def measure_tokens(self, messages: list, state_name: str = None) -> int:
         """Proactively measure tokens using driver or fallback heuristic."""
+        active_messages = [m for m in messages if not m.get("gc") and not m.get("tombstone")]
+        if state_name is not None:
+            from assets.core.blocks import project_blocks_for_state, project_reasoning_for_state
+            projected = []
+            for m in active_messages:
+                if "blocks" in m and isinstance(m["blocks"], list):
+                    is_tool = (m.get("role") == "tool")
+                    visible_text = project_blocks_for_state(m["blocks"], state_name, is_tool_msg=is_tool)
+                    reasoning_text = project_reasoning_for_state(m["blocks"], state_name) if m.get("role") == "assistant" else ""
+                    if not visible_text and not reasoning_text and not m.get("tool_calls") and not is_tool:
+                        continue
+                    m = {**m, "content": visible_text}
+                    if reasoning_text:
+                        m["reasoning_content"] = reasoning_text
+                    else:
+                        m.pop("reasoning_content", None)
+                projected.append(m)
+            active_messages = projected
         model = self.config.get("model", "")
         if hasattr(self, 'driver'):
             try:
-                tokens = await self.driver.measure_tokens(model, messages)
+                tokens = await self.driver.measure_tokens(model, active_messages)
                 if tokens > 0:
                     self.current_tokens = tokens
                     return self.current_tokens
@@ -138,9 +162,39 @@ class AskContext:
                 pass
 
         # Fallback character estimation if driver returns 0
-        total_chars = sum(len(str(m.get("content", ""))) for m in messages)
+        total_chars = sum(
+            content_char_estimate(m.get("content", "")) + len(str(m.get("reasoning_content", "")))
+            for m in active_messages
+        )
         self.current_tokens = int(total_chars / 3.5)
         return self.current_tokens
+
+    async def check_media_permission(self, media_type: str, source_desc: str = "", model_name: str = "") -> tuple[bool, str]:
+        """Check model multimodal toggle ('on' | 'off' | 'auto') and prompt once per session on 'auto'."""
+        target_model = model_name or self.config.get("model", "")
+        custom_dir = getattr(self, "custom_models_dir", None)
+        mode = ModelResolver.get_multimodal_mode(target_model, media_type, custom_models_dir=custom_dir)
+        if mode == "off":
+            return False, f"Multimodal '{media_type}' input is disabled ('off') for model '{target_model or 'default'}'."
+        if mode == "on":
+            return True, "Allowed by model profile."
+
+        perms = getattr(self, "media_permissions", None)
+        if perms is None:
+            perms = {}
+            self.media_permissions = perms
+        if media_type in perms:
+            if perms[media_type]:
+                return True, "Allowed for this session."
+            return False, f"User denied '{media_type}' multimodal input for this session."
+
+        async with self.ui_lock:
+            ans = await self.async_prompt_user(
+                f"Allow {media_type} input ({source_desc}) for model '{target_model or 'default'}' in this session? (y/n): "
+            )
+            allowed = ans.strip().lower() == "y"
+            perms[media_type] = allowed
+            return allowed, ("Allowed for this session." if allowed else f"User denied '{media_type}' multimodal input for this session.")
 
     def _resolve_assets_dir(self) -> Path:
         if path := os.environ.get('ASK_ASSETS_DIR'):

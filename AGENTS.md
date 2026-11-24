@@ -38,6 +38,7 @@ table: `docs/index.md`.
 | Agent profile JSON | `docs/agents.md` |
 | States / transitions | `docs/states.md` |
 | Tools (`@ask_tool`) | `docs/tools.md` |
+| Turn/tool extensions (`@ask_extension`) | `docs/extensions.md` |
 | Context providers | `docs/context-providers.md` |
 | Evaluators / hooks | `docs/evaluators.md` |
 | API backends / `-ap` / presets | `docs/providers.md` |
