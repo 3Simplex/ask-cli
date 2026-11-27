@@ -22,6 +22,7 @@ from pathlib import Path
 from assets.agent import Agent
 from assets.core.models import ModelResolver
 from assets.tools.create_state import create_state_handler
+from assets.core.registry import TOOL_REGISTRY
 from assets.apis.openai_compatible import OpenAiCompatibleDriver
 from assets.apis.routers.freetoken import FreeTokenDriver
 from assets.apis.routers.llama_cpp import LlamaCppDriver
@@ -116,6 +117,96 @@ class ProductionSeamGates(unittest.TestCase):
         self.assertIn("messages", payload)
         self.assertIn("tools", payload)
         self.assertEqual(payload["model"], ctx.config["model"])
+
+    def test_dynamic_state_context_provider_cache_ttl_coercion(self):
+        """Regression Gate: string/null/invalid cache_ttl values from LLM-authored
+
+        context_providers must not raise TypeError on warm-cache turns in _resolve_context().
+        """
+        ctx = _FakeCtx()
+        agent = Agent(ctx, "dev")
+
+        # Decorator description specifies int without anchoring on a literal number
+        cp_desc = TOOL_REGISTRY["create_state"]["schema"]["function"]["parameters"]["properties"]["context_providers"]["description"]
+        self.assertIn("cache_ttl: int value", cp_desc)
+        self.assertIn('"cache_ttl": <int>', cp_desc)
+
+        # Non-list allowed_tools degrades to clean error instead of TypeError
+        bad_tools_res = asyncio.run(create_state_handler(ctx, agent, {
+            "name": "bad_tools_state",
+            "allowed_tools": "set_state",
+            "description": "invalid tools",
+            "reasoning": "none",
+            "system_prompt": "Hi",
+        }))
+        self.assertIn("Error:", bad_tools_res)
+
+        args = {
+            "name": "ttl_ctx_seam_test",
+            "allowed_tools": ["set_state"],
+            "description": "cache ttl normalization",
+            "context_providers": {
+                "cached_val": {"command": "echo ok", "refresh": "state_change", "cache_ttl": "3600"},
+                "null_ttl": {"command": "echo ok2", "refresh": "state_change", "cache_ttl": None},
+                "bad_ttl": {"command": "echo ok3", "refresh": "state_change", "cache_ttl": "abc"},
+                "bool_ttl": {"command": "echo ok4", "refresh": "state_change", "cache_ttl": True},
+                "bad_entry": "not-a-dict",
+            },
+            "reasoning": "none",
+            "system_prompt": "{cached_val}",
+        }
+
+        create_res = asyncio.run(create_state_handler(ctx, agent, args))
+        self.assertIn("SUCCESS", create_res)
+
+        providers = agent.dynamic_states["ttl_ctx_seam_test"]["context_providers"]
+        self.assertEqual(providers["cached_val"]["cache_ttl"], 3600)
+        self.assertIs(type(providers["cached_val"]["cache_ttl"]), int)
+        self.assertNotIn("cache_ttl", providers["null_ttl"])
+        self.assertNotIn("cache_ttl", providers["bad_ttl"])
+        self.assertNotIn("cache_ttl", providers["bool_ttl"])
+        self.assertNotIn("bad_entry", providers)
+
+        ok, msg = asyncio.run(agent.transition_to("ttl_ctx_seam_test"))
+        self.assertTrue(ok, f"Transition failed: {msg}")
+
+        # Turn 1 (cold cache) and Turn 2 (warm cache): must not raise TypeError
+        first_ctx = asyncio.run(agent._resolve_context())
+        second_ctx = asyncio.run(agent._resolve_context())
+        self.assertEqual(first_ctx["cached_val"], "ok")
+        self.assertEqual(second_ctx["cached_val"], "ok")
+
+        # Overwriting the dynamic state evicts its cached provider values
+        overwrite_res = asyncio.run(create_state_handler(ctx, agent, {
+            "name": "ttl_ctx_seam_test",
+            "allowed_tools": ["set_state"],
+            "description": "cache ttl overwrite",
+            "context_providers": {
+                "cached_val": {"command": "echo ok_v2", "refresh": "state_change", "cache_ttl": 3600},
+            },
+            "reasoning": "none",
+            "system_prompt": "{cached_val}",
+        }))
+        self.assertIn("SUCCESS", overwrite_res)
+        third_ctx = asyncio.run(agent._resolve_context())
+        self.assertEqual(third_ctx["cached_val"], "ok_v2")
+
+        # Also guard pre-existing unnormalized state (e.g., resumed thread JSON)
+        agent.dynamic_states["legacy_ttl_state"] = {
+            "allowed_tools": ["set_state"],
+            "context_providers": {
+                "legacy_str": {"command": "echo legacy", "refresh": "state_change", "cache_ttl": "3600"},
+                "legacy_neg": {"command": "echo neg", "refresh": "state_change", "cache_ttl": -5},
+            },
+            "reasoning": "none",
+            "system_prompt": "{legacy_str}",
+        }
+        ok2, msg2 = asyncio.run(agent.transition_to("legacy_ttl_state"))
+        self.assertTrue(ok2, f"Transition failed: {msg2}")
+        asyncio.run(agent._resolve_context())
+        warm_legacy = asyncio.run(agent._resolve_context())
+        self.assertEqual(warm_legacy["legacy_str"], "legacy")
+        self.assertEqual(warm_legacy["legacy_neg"], "neg")
 
     # =========================================================================
     # SEAM 2: Wire Dialect & Driver Serialization Seam

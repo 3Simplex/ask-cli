@@ -16,6 +16,7 @@ from .core.validation import (
     normalize_extensions,
     coerce_ttl_turns,
     parse_ttl_override_entry,
+    coerce_cache_ttl,
 )
 from .core.blocks import project_blocks_for_state, project_reasoning_for_state, expire_state_blocks
 
@@ -131,10 +132,12 @@ class Agent:
         )
 
         async def resolve_one(key, cfg):
+            if not isinstance(cfg, dict):
+                return key, ""
             # Default to 'shell' if not specified for backward compatibility
             ptype = cfg.get("type", "shell")
             policy = cfg.get("refresh", "first_turn")
-            ttl = cfg.get("cache_ttl", 0)
+            ttl = coerce_cache_ttl(cfg.get("cache_ttl", 0))
 
             # 1. Check cache
             if key in self._context_cache:

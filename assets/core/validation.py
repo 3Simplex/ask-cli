@@ -5,33 +5,97 @@ wrong type (e.g. context_providers: "" instead of {}). Downstream code uses
 {**x} merging which raises TypeError on any non-mapping. Centralizing the
 coercion + clear error reporting keeps every boundary consistent.
 """
-from typing import Any, Dict, Optional, Tuple
+import math
+from typing import Any, Dict, List, Optional, Tuple, Union
+
+
+def parse_cache_ttl(raw: Any) -> Tuple[Optional[Union[int, float]], bool]:
+    """Parse an optional non-negative numeric cache_ttl (seconds).
+
+    Returns (parsed_value_or_None, is_valid). None input is treated as unset (None, True).
+    Booleans, non-finite floats, negative values, and non-numeric strings are invalid.
+    """
+    if raw is None:
+        return None, True
+    if isinstance(raw, bool):
+        return None, False
+    if isinstance(raw, int):
+        return (raw, True) if raw >= 0 else (None, False)
+    if isinstance(raw, float):
+        return (raw, True) if (math.isfinite(raw) and raw >= 0) else (None, False)
+    if isinstance(raw, str):
+        cleaned = raw.strip()
+        if not cleaned:
+            return None, False
+        try:
+            num: Union[int, float] = int(cleaned)
+        except ValueError:
+            try:
+                num = float(cleaned)
+            except ValueError:
+                return None, False
+            if not math.isfinite(num):
+                return None, False
+        return (num, True) if num >= 0 else (None, False)
+    return None, False
+
+
+def coerce_cache_ttl(raw: Any) -> Union[int, float]:
+    """Coerce a cache_ttl value into a safe non-negative number (0 if unset/invalid)."""
+    val, ok = parse_cache_ttl(raw)
+    return val if (ok and val is not None) else 0
 
 
 def validate_context_providers(value: Any, source: str = "context_providers") -> Tuple[Dict, str]:
     """Validate and normalize a context_providers argument.
 
     Returns (normalized_dict, note).
-    - If value is None or already a dict, returns it as-is (dict copy).
+    - If value is None, returns ({}, "").
     - If value is a non-mapping (e.g. empty string ""), returns ({}, note)
       where note explains the correction so callers can surface it.
-    - If value is a dict, returns a shallow copy to prevent mutation of the
-      caller's structure.
+    - If value is a dict, returns a normalized copy where non-dict entries are
+      dropped and each provider's cache_ttl is validated/coerced to a number.
 
     The note is empty when no correction was needed.
     """
     if value is None:
         return {}, ""
 
-    if isinstance(value, dict):
-        return dict(value), ""
+    if not isinstance(value, dict):
+        # Non-mapping (string, list, int, etc.) — normalize to {} with a note
+        note = (
+            f"Note: {source} arrived as {type(value).__name__} and was ignored; "
+            "omit the key (do not pass an empty string) when no providers are needed."
+        )
+        return {}, note
 
-    # Non-mapping (string, list, int, etc.) — normalize to {} with a note
-    note = (
-        f"Note: {source} arrived as {type(value).__name__} and was ignored; "
-        "omit the key (do not pass an empty string) when no providers are needed."
-    )
-    return {}, note
+    normalized: Dict[str, Dict[str, Any]] = {}
+    notes: List[str] = []
+    for k, cfg in value.items():
+        if not isinstance(k, str) or not k:
+            notes.append(f"ignored invalid provider key {k!r}")
+            continue
+        if not isinstance(cfg, dict):
+            notes.append(f"ignored provider '{k}' (expected object, got {type(cfg).__name__})")
+            continue
+
+        entry = dict(cfg)
+        if "cache_ttl" in entry:
+            raw_ttl = entry["cache_ttl"]
+            parsed_ttl, ok = parse_cache_ttl(raw_ttl)
+            if not ok:
+                entry.pop("cache_ttl")
+                notes.append(f"ignored invalid cache_ttl on '{k}' (expected non-negative int)")
+            elif parsed_ttl is None:
+                entry.pop("cache_ttl")
+            else:
+                entry["cache_ttl"] = parsed_ttl
+                if isinstance(raw_ttl, str):
+                    notes.append(f"coerced cache_ttl on '{k}' from str to {type(parsed_ttl).__name__}")
+        normalized[k] = entry
+
+    note = f"Note: {source}: {'; '.join(notes)}." if notes else ""
+    return normalized, note
 
 
 def safe_merge_mappings(*mappings: Any) -> Dict:
