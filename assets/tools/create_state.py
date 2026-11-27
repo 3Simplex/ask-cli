@@ -28,9 +28,9 @@ from assets.core.validation import validate_context_providers, parse_ttl_overrid
         "context_providers": {
             "type": "object",
             "description": "Variables injected into this state's system_prompt at runtime. Each provider can be:\n"
-                        "- Shell command: {\"command\": \"shell cmd\", \"refresh\": \"always|state_change\", \"cache_ttl\": <sec>}\n"
-                        "- HTTP API: {\"type\": \"api\", \"url\": \"https://...\", \"method\": \"GET\", \"cache_ttl\": <sec>}\n"
-                        "Note: Shell commands run in CWD. Fast-changing data should use 'always'; static references should use 'state_change'; Optionally include a time based refresh cache_ttl."
+                        "- Shell command: {\"command\": \"shell cmd\", \"refresh\": \"always|state_change\", \"cache_ttl\": <int>}\n"
+                        "- HTTP API: {\"type\": \"api\", \"url\": \"https://...\", \"method\": \"GET\", \"refresh\": \"always|state_change\", \"cache_ttl\": <int>}\n"
+                        "Note: Shell commands run in CWD. Fast-changing data should use 'always'; static references should use 'state_change'; Optionally include a time based refresh cache_ttl: int value."
         },
         "reasoning": {
             "type": "string",
@@ -57,7 +57,12 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
 
     # Validate against the agent's overall profile tools, NOT the current state's active tools
     agent_tools = set(agent.profile.get("tools", []))
-    requested_tools = set(args.get("allowed_tools", []))
+    raw_allowed_tools = args.get("allowed_tools", [])
+    if raw_allowed_tools is None:
+        raw_allowed_tools = []
+    if not isinstance(raw_allowed_tools, list) or not all(isinstance(t, str) for t in raw_allowed_tools):
+        return "Error: allowed_tools must be a list of tool name strings."
+    requested_tools = set(raw_allowed_tools)
     if not requested_tools.issubset(agent_tools):
         missing = requested_tools - agent_tools
         return f"Error: Tools {missing} are not available to this agent's profile."
@@ -69,7 +74,7 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
 
     # Build the state config without model-specific floats or token budgets
     state_config = {
-        "allowed_tools": args.get("allowed_tools", []),
+        "allowed_tools": list(raw_allowed_tools),
         "system_prompt": args.get("system_prompt", ""),
         "context_providers": providers,
         "reasoning": args.get("reasoning", "none"),
@@ -99,6 +104,20 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
 
     if name in agent.dynamic_states:
         expire_state_blocks(internal_msgs, name, include_scoped_tools=True)
+        prev_cfg = agent.dynamic_states.get(name)
+        ctx_cache = getattr(agent, "_context_cache", None)
+        if isinstance(ctx_cache, dict) and isinstance(prev_cfg, dict):
+            prev_providers = prev_cfg.get("context_providers")
+            raw_cmds = getattr(agent, "_raw_commands", None) or {}
+            state_cmds = getattr(agent, "_state_commands", None) or {}
+            static_keys = set(raw_cmds)
+            for s_map in state_cmds.values():
+                if isinstance(s_map, dict):
+                    static_keys.update(s_map)
+            if isinstance(prev_providers, dict):
+                for key in prev_providers:
+                    if key not in static_keys or key in providers:
+                        ctx_cache.pop(key, None)
 
     # Store it in dynamic states
     agent.dynamic_states[name] = state_config
