@@ -56,8 +56,10 @@ they are intentionally NOT in `DEFAULTS`:
 | --- | --- | --- |
 | `model_override` | unset | Route this evaluator to a different model |
 | `api_override` / `api_key_override` | unset | Route this evaluator to a different API |
-| `timeout` | falls back to global `timeout` | Evaluator timeout (ms) |
-| `max_tokens` | unset (a decorator may set its own) | Max response tokens |
+| `timeout` | falls back to global `timeout / 1000` | Hard HTTP socket timeout in seconds |
+| `soft_timeout` | falls back to model profile | Soft alert timer in seconds (alerts + webhook without stopping generation) |
+| `max_tokens` | falls back to model profile | Override max response tokens (default uses profile `effort_map` budget) |
+| `alert_webhook_url` | falls back to `webhook_url` | Discord webhook URL for soft-timer alerts |
 | `post_hooks` | `[]` | Hook names to fire after this evaluator |
 
 ## Defaults: Single Source of Truth

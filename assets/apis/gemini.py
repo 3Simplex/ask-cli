@@ -83,7 +83,7 @@ class GeminiDriver(BaseApiDriver):
         # (max_tokens) is capped at 8,192 tokens per turn. Clamping prevents
         # Google's scheduler from rejecting the request with 503 UNAVAILABLE.
         max_output = self.config.get("max_output_tokens", 8192)
-        payload["max_tokens"] = min(spec.max_tokens, max_output)
+        payload["max_tokens"] = min(spec.max_tokens, max_output) if spec.max_tokens is not None else max_output
 
         if spec.supports_thinking and spec.reasoning_effort != "none":
             payload["reasoning_effort"] = spec.reasoning_effort

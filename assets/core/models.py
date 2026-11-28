@@ -1,6 +1,7 @@
 """Model metadata resolution via declarative profiles and file inspection."""
 
 import os
+import copy
 import re
 import json
 import uuid
@@ -15,10 +16,12 @@ class GenerationSpec:
     """Driver-agnostic description of a single completion request."""
     temperature: float = 0.7
     top_p: float = 0.95
-    max_tokens: int = 1024
+    max_tokens: Optional[int] = 1024
+    soft_timeout: Optional[float] = None
     thinking_enabled: bool = False
     supports_thinking: bool = False
     reasoning_effort: str = "none"
+    reasoning_intent: str = "none"
     template_kwargs: Dict[str, Any] = field(default_factory=dict)
     presence_penalty: Optional[float] = None
     tokens: Dict[str, List[Tuple[str, Optional[str]]]] = field(default_factory=dict)
@@ -54,9 +57,9 @@ class ModelResolver:
         return Path.home() / ".local" / "share" / "ask" / "models"
 
     @classmethod
-    def load_profiles(cls, custom_models_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
-        """Load profiles, preferring custom user directory over built-in assets/models/."""
-        profiles: List[Dict[str, Any]] = []
+    def load_profiles_with_source(cls, custom_models_dir: Optional[Path] = None) -> List[Tuple[Dict[str, Any], Optional[Path], bool]]:
+        """Load profiles with (profile, path, is_custom), preferring custom user directory."""
+        profiles: List[Tuple[Dict[str, Any], Optional[Path], bool]] = []
         seen_names = set()
 
         u_dir = cls._get_user_profiles_dir(custom_models_dir)
@@ -66,7 +69,7 @@ class ModelResolver:
                     prof = json.loads(f.read_text())
                     name = prof.get("name") or f.stem
                     prof.setdefault("name", name)
-                    profiles.append(prof)
+                    profiles.append((prof, f, True))
                     seen_names.add(name)
                 except Exception:
                     pass
@@ -79,29 +82,44 @@ class ModelResolver:
                     name = prof.get("name") or f.stem
                     if name in seen_names:
                         continue
-                    profiles.append(prof)
+                    profiles.append((prof, f, False))
                 except Exception:
                     pass
         return profiles
 
     @classmethod
-    def get_profile(cls, model_name: str, custom_models_dir: Optional[Path] = None) -> Dict[str, Any]:
-        """Match a model name against profile patterns, falling back to default.json."""
-        profiles = cls.load_profiles(custom_models_dir=custom_models_dir)
+    def load_profiles(cls, custom_models_dir: Optional[Path] = None) -> List[Dict[str, Any]]:
+        """Load profiles, preferring custom user directory over built-in assets/models/."""
+        return [prof for prof, _, _ in cls.load_profiles_with_source(custom_models_dir=custom_models_dir)]
+
+    @classmethod
+    def get_profile_with_source(
+        cls, model_name: str, custom_models_dir: Optional[Path] = None
+    ) -> Tuple[Dict[str, Any], Optional[Path], bool]:
+        """Match a model name against profile patterns, returning (profile, path, is_custom)."""
+        profiles = cls.load_profiles_with_source(custom_models_dir=custom_models_dir)
         model_clean = (model_name or "").lower()
 
-        # 1. Match specific profiles first (custom profiles precede built-ins in list)
-        for prof in profiles:
+        # 1. Match specific profiles first; custom always precedes built-in,
+        #    and exact/more-specific patterns beat broad wildcards.
+        matches = []
+        for idx, (prof, path, is_custom) in enumerate(profiles):
             if prof.get("name") == "default":
                 continue
             for pattern in prof.get("match", []):
                 if fnmatch.fnmatch(model_clean, pattern.lower()):
-                    return prof
+                    is_exact = 1 if not any(ch in pattern for ch in "*?[") else 0
+                    literal_len = len(pattern.replace("*", "").replace("?", ""))
+                    matches.append(((1 if is_custom else 0, is_exact, literal_len, -idx), prof, path, is_custom))
+                    break
+        if matches:
+            _, prof, path, is_custom = max(matches, key=lambda item: item[0])
+            return prof, path, is_custom
 
         # 2. Fallback to default profile
-        for prof in profiles:
+        for prof, path, is_custom in profiles:
             if prof.get("name") == "default":
-                return prof
+                return prof, path, is_custom
 
         # 3. Hardcoded fallback if no profiles exist
         return {
@@ -109,7 +127,100 @@ class ModelResolver:
             "supports_thinking": False,
             "options": {"reasoning": ["none"]},
             "sampling": {"default": {"temperature": 0.2, "top_p": 0.9}}
-        }
+        }, None, False
+
+    @classmethod
+    def get_profile(cls, model_name: str, custom_models_dir: Optional[Path] = None) -> Dict[str, Any]:
+        """Match a model name against profile patterns, falling back to default.json."""
+        return cls.get_profile_with_source(model_name, custom_models_dir=custom_models_dir)[0]
+
+    @staticmethod
+    def _resolve_effort_entry(
+        profile: Dict[str, Any], intent: str
+    ) -> Tuple[Optional[str], bool, Optional[int], Optional[float]]:
+        """Extract (wire_effort, has_max_tokens, max_tokens, soft_timeout) from profile.effort_map."""
+        effort_map = profile.get("effort_map")
+        if not isinstance(effort_map, dict) or not effort_map:
+            return None, False, None, None
+
+        raw = effort_map.get(intent)
+        effort: Optional[str] = None
+        if isinstance(raw, str) and raw:
+            effort = raw
+        elif isinstance(raw, dict):
+            raw_effort = raw.get("effort")
+            if isinstance(raw_effort, str) and raw_effort:
+                effort = raw_effort
+
+        budget_entry = raw if intent in effort_map else effort_map.get("none")
+        if isinstance(budget_entry, dict):
+            has_max = "max_tokens" in budget_entry
+            raw_max = budget_entry.get("max_tokens")
+            if isinstance(raw_max, int) and not isinstance(raw_max, bool) and raw_max > 0:
+                max_tok: Optional[int] = raw_max
+            else:
+                max_tok = None
+            raw_to = budget_entry.get("timeout")
+            if isinstance(raw_to, (int, float)) and not isinstance(raw_to, bool) and raw_to > 0:
+                soft_to: Optional[float] = float(raw_to)
+            else:
+                soft_to = None
+            return effort, has_max, max_tok, soft_to
+
+        return effort, False, None, None
+
+    @classmethod
+    def save_budget_override(
+        cls,
+        model_name: str,
+        reasoning_intent: str,
+        new_budget: Optional[int],
+        custom_models_dir: Optional[Path] = None,
+    ) -> Path:
+        """Persist a per-reasoning token budget to a custom model profile."""
+        u_dir = cls._get_user_profiles_dir(custom_models_dir) or (Path.home() / ".local" / "share" / "ask" / "models")
+        u_dir.mkdir(parents=True, exist_ok=True)
+
+        prof, source_path, is_custom = cls.get_profile_with_source(
+            model_name, custom_models_dir=custom_models_dir
+        )
+        updated = copy.deepcopy(prof)
+
+        if is_custom and source_path is not None:
+            target_path = source_path
+        else:
+            clean_id = (model_name or "custom-model").strip()
+            safe_stem = re.sub(r"[^a-zA-Z0-9._-]+", "_", clean_id).strip("._") or "custom-model"
+            target_path = u_dir / f"{safe_stem}.json"
+            if target_path.exists():
+                try:
+                    updated = json.loads(target_path.read_text())
+                except Exception:
+                    pass
+            updated["name"] = clean_id
+            updated["match"] = [clean_id] if model_name else ["*"]
+            updated.pop("_provisional", None)
+
+        intent = reasoning_intent or "none"
+        effort_map = updated.setdefault("effort_map", {})
+        existing = effort_map.get(intent)
+        if isinstance(existing, dict):
+            existing["max_tokens"] = new_budget
+        else:
+            if isinstance(existing, str) and existing:
+                effort_val = existing
+            elif updated.get("supports_thinking", False):
+                effort_val = "xhigh" if (intent == "high" and "xhigh" in updated.get("options", {}).get("reasoning", [])) else intent
+            else:
+                effort_val = "none"
+            effort_map[intent] = {
+                "effort": effort_val,
+                "max_tokens": new_budget,
+                "timeout": None,
+            }
+
+        target_path.write_text(json.dumps(updated, indent=2) + "\n")
+        return target_path
 
     @staticmethod
     def default_metadata() -> Dict[str, Any]:
@@ -524,7 +635,7 @@ class ModelResolver:
         cls,
         model_target: Any,
         reasoning_intent: Optional[str] = None,
-        remaining_tokens: int = 2048,
+        remaining_tokens: Optional[int] = 2048,
         safety_buffer: int = 1000,
         model_meta: Optional[Dict[str, Any]] = None,
         custom_models_dir: Optional[Path] = None,
@@ -539,7 +650,20 @@ class ModelResolver:
 
         profile = cls.get_profile(model_name, custom_models_dir=custom_models_dir)
         intent = reasoning_intent or "none"
-        max_tokens = max(256, int(remaining_tokens) - int(safety_buffer))
+        effort_val, has_profile_max, profile_max_tokens, soft_timeout = cls._resolve_effort_entry(profile, intent)
+
+        if has_profile_max:
+            if profile_max_tokens is None:
+                max_tokens: Optional[int] = None
+            elif remaining_tokens is not None:
+                ceiling = max(256, int(remaining_tokens) - int(safety_buffer))
+                max_tokens = min(profile_max_tokens, ceiling)
+            else:
+                max_tokens = profile_max_tokens
+        elif remaining_tokens is not None:
+            max_tokens = max(256, int(remaining_tokens) - int(safety_buffer))
+        else:
+            max_tokens = None
 
         supports_thinking = bool(profile.get("supports_thinking", False) or meta.get("supports_thinking", False))
         thinking_enabled = supports_thinking and (intent != "none")
@@ -563,8 +687,8 @@ class ModelResolver:
                 if "preserve_thinking" in supported_kwargs:
                     template_kwargs["preserve_thinking"] = True
 
-            if profile.get("effort_map") and intent in profile["effort_map"]:
-                reasoning_effort = profile["effort_map"][intent]
+            if effort_val:
+                reasoning_effort = effort_val
             elif intent == "high" and "xhigh" in levels:
                 reasoning_effort = "xhigh"
             elif intent in levels:
@@ -595,9 +719,11 @@ class ModelResolver:
             temperature=s_cfg.get("temperature", 0.7),
             top_p=s_cfg.get("top_p", 0.95),
             max_tokens=max_tokens,
+            soft_timeout=soft_timeout,
             thinking_enabled=thinking_enabled,
             supports_thinking=supports_thinking,
             reasoning_effort=reasoning_effort,
+            reasoning_intent=intent,
             template_kwargs=template_kwargs,
             presence_penalty=presence_penalty,
             tokens=tokens,

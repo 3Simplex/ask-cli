@@ -35,7 +35,7 @@ async def gold_star_evaluator_handler(ctx, agent, input_data, eval_msgs, config)
     # Normalize session name for matching
     session_name = input_data.get("session_name", "").strip()
     feedback = input_data.get("feedback", "")
-    session_name = session_name.split()[0]
+    session_name = session_name.split()[0].lower()
 
     # Match files that contain the session name (case-insensitive)
     matches = []
@@ -95,6 +95,9 @@ async def gold_star_evaluator_handler(ctx, agent, input_data, eval_msgs, config)
 
     sys_prompt = "Be concise. Reference specific tool calls/messages in your scoring notes."
     result = await llm_eval_call(ctx, sys_prompt, prompt, config)
+
+    if result.status == "FAIL":
+        return result
 
     if not result.reasoning:
         return EvalResult(status="FAIL", reasoning="Empty response")

@@ -16,6 +16,7 @@ from assets.agent import Agent, scrub_hallucinated_ids
 from assets.core.blocks import ContentBlock, tick_turn_blocks
 from assets.core.journal import EventJournal
 from assets.core.media import build_media_part, content_char_estimate, content_to_text_summary
+from assets.core.eval_runner import post_with_soft_timer, prompt_for_budget_retry, write_debug_dump
 from assets.core.models import ModelResolver
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
 
@@ -826,8 +827,12 @@ async def main():
             for i, key in enumerate(arg_keys):
                 input_data[key] = query_parts[i] if i < len(query_parts) else ""
 
-        with Live(Spinner("dots", text=f"Evaluating...", style="cyan"), transient=True):
-            result = await dispatch_evaluator(ctx, args.evaluator, input_data, agent, internal_msgs)
+        with Live(Spinner("dots", text=f"Evaluating...", style="cyan"), transient=True) as live:
+            ctx._active_live = live
+            try:
+                result = await dispatch_evaluator(ctx, args.evaluator, input_data, agent, internal_msgs)
+            finally:
+                ctx._active_live = None
 
         color = "green" if result.passed else "red"
         console.print(f"[bold {color}]Status:[/bold {color}] {result.status}")
@@ -860,67 +865,116 @@ async def main():
 
         fresh_ctx = await agent._resolve_context()
 
-        # Pass internal_msgs directly — agent handles ID injection inline
-        payload = await agent.get_api_payload(internal_msgs, fresh_ctx, interactive=args.interactive)
+        while True:
+            # Pass internal_msgs directly — agent handles ID injection inline
+            payload = await agent.get_api_payload(internal_msgs, fresh_ctx, interactive=args.interactive)
 
-        # Inject the active session model into the payload via driver
-        model = ctx.config.get("model")
-        if model:
-            payload["model"] = ctx.driver.format_model_name(model) if hasattr(ctx, "driver") and ctx.driver else model
+            # Inject the active session model into the payload via driver
+            model = ctx.config.get("model")
+            if model:
+                payload["model"] = ctx.driver.format_model_name(model) if hasattr(ctx, "driver") and ctx.driver else model
 
-        with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...", style="cyan"), transient=True) as live:
-            # --- API EXECUTION WITH RETRY ON WARMUP ---
-            max_retries = 30
-            retry_count = 0
-            response_msg = None
-            finish_reason = None
+            last_spec = getattr(agent, "_last_spec", None)
+            soft_timeout = getattr(last_spec, "soft_timeout", None)
+            reasoning_intent = getattr(last_spec, "reasoning_intent", "none")
+            hard_timeout = max(1.0, defaults.get(ctx.config, "timeout") / 1000.0)
 
-            while retry_count < max_retries:
+            with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...", style="cyan"), transient=True) as live:
+                ctx._active_live = live
+                # --- API EXECUTION WITH RETRY ON WARMUP ---
+                max_retries = 30
+                retry_count = 0
+                response_msg = None
+                finish_reason = None
+
                 try:
-                    r = await asyncio.to_thread(
-                        requests.post, f"{defaults.get(ctx.config, 'api_base')}/chat/completions",
-                        headers={"Authorization": f"Bearer {defaults.get(ctx.config, 'api_key')}"},
-                        json=payload, timeout=defaults.get(ctx.config, "timeout")
-                    )
+                    while retry_count < max_retries:
+                        try:
+                            r = await post_with_soft_timer(
+                                ctx,
+                                payload,
+                                hard_timeout=hard_timeout,
+                                soft_timeout=soft_timeout,
+                                source_label=f"Agent '{agent.name}'",
+                                alert_name=f"agent:{agent.name}",
+                                model_name=model or "",
+                                reasoning_intent=reasoning_intent,
+                                input_data={"state": agent.state_name},
+                            )
 
-                    # If model is still loading weights into VRAM, wait and retry
-                    if r.status_code == 503 and "still loading" in r.text.lower():
-                        retry_count += 1
-                        live.update(Spinner("dots", text=f"Model is loading weights into GPU ({retry_count * 2}s)...", style="yellow"))
-                        await asyncio.sleep(2)
-                        continue
+                            # If model is still loading weights into VRAM, wait and retry
+                            if r.status_code == 503 and "still loading" in r.text.lower():
+                                retry_count += 1
+                                live.update(Spinner("dots", text=f"Model is loading weights into GPU ({retry_count * 2}s)...", style="yellow"))
+                                await asyncio.sleep(2)
+                                continue
 
-                    # If model failed or requires restart, don't loop endlessly
-                    if r.status_code == 503 and "maintenance failed" in r.text.lower():
-                        console.print(f"\n[bold red]API Error:[/bold red] Engine failed to start ({r.text.strip()}).")
-                        break
+                            # If model failed or requires restart, don't loop endlessly
+                            if r.status_code == 503 and "maintenance failed" in r.text.lower():
+                                console.print(f"\n[bold red]API Error:[/bold red] Engine failed to start ({r.text.strip()}).")
+                                break
 
-                    r.raise_for_status()
-                    response_data = r.json()
-                    choice0 = response_data['choices'][0]
-                    response_msg = choice0['message']
-                    finish_reason = choice0.get('finish_reason')
+                            r.raise_for_status()
+                            response_data = r.json()
+                            choice0 = response_data['choices'][0]
+                            response_msg = choice0['message']
+                            finish_reason = choice0.get('finish_reason')
 
-                    if "usage" in response_data:
-                        ctx.current_tokens = response_data["usage"].get("total_tokens", ctx.current_tokens)
-                    break
+                            if "usage" in response_data:
+                                ctx.current_tokens = response_data["usage"].get("total_tokens", ctx.current_tokens)
+                            break
 
-                except requests.exceptions.RequestException as e:
-                    if getattr(e, 'response', None) is not None and e.response.status_code == 503 and "still loading" in e.response.text.lower():
-                        retry_count += 1
-                        live.update(Spinner("dots", text=f"Model is loading weights into GPU ({retry_count * 2}s)...", style="yellow"))
-                        await asyncio.sleep(2)
-                        continue
+                        except requests.exceptions.RequestException as e:
+                            if getattr(e, 'response', None) is not None and e.response.status_code == 503 and "still loading" in e.response.text.lower():
+                                retry_count += 1
+                                live.update(Spinner("dots", text=f"Model is loading weights into GPU ({retry_count * 2}s)...", style="yellow"))
+                                await asyncio.sleep(2)
+                                continue
 
-                    err_msg = str(e)
-                    if hasattr(e, 'response') and e.response is not None:
-                        try: err_msg += f"\nDetails: {e.response.json()}"
-                        except: err_msg += f"\nDetails: {e.response.text}"
-                    console.print(f"\n[bold red]API Error:[/bold red] {err_msg}")
-                    break
+                            err_msg = str(e)
+                            if hasattr(e, 'response') and e.response is not None:
+                                try: err_msg += f"\nDetails: {e.response.json()}"
+                                except: err_msg += f"\nDetails: {e.response.text}"
+                            console.print(f"\n[bold red]API Error:[/bold red] {err_msg}")
+                            break
+                finally:
+                    ctx._active_live = None
 
             if not response_msg:
                 break
+
+            if finish_reason == "length":
+                raw_dump = (
+                    response_msg.get("content")
+                    or response_msg.get("reasoning_content")
+                    or response_msg.get("reasoning")
+                    or ""
+                )
+                current_budget = getattr(last_spec, "max_tokens", None)
+                debug_file = write_debug_dump(
+                    raw_dump,
+                    f"Token budget reached (finish_reason=length, max_tokens={current_budget})",
+                    ctx,
+                    f"agent_{agent.name}",
+                )
+                should_retry, new_budget = await prompt_for_budget_retry(
+                    ctx, model or "", reasoning_intent, current_budget, debug_file
+                )
+                if should_retry:
+                    saved_path = ModelResolver.save_budget_override(
+                        model_name=model or "",
+                        reasoning_intent=reasoning_intent,
+                        new_budget=new_budget,
+                        custom_models_dir=getattr(ctx, "custom_models_dir", None),
+                    )
+                    label = str(new_budget) if new_budget is not None else "unlimited"
+                    console.print(f"[green]✓ Saved '{reasoning_intent}' budget ({label}) to {saved_path}. Retrying...[/green]")
+                    continue
+
+            break
+
+        if not response_msg:
+            break
 
         raw_content = response_msg.get('content') or ""
         raw_reasoning = response_msg.get('reasoning_content') or response_msg.get('reasoning') or ""

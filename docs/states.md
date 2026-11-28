@@ -42,7 +42,8 @@ state definition works across every backend.
 - `reasoning`: cognitive intent for the state — one of `none`, `low`, `medium`, `high`
   (default `none`). The model profile translates it: `supports_thinking` gates whether
   thinking turns on at all, `effort_map` picks the wire effort label, and `sampling.thinking`
-  vs `sampling.none` supplies temperature/top_p/presence_penalty.
+  vs `sampling.none` supplies temperature/top_p/presence_penalty. `effort_map` also
+  carries per-intent token budgets (`max_tokens`) and soft-timer thresholds (`timeout`).
 - `temperature`: accepted for backward shape-compatibility but **no longer governs the wire
   value**. Sampling is profile-owned (`assets/models/*.json`, resolved by
   `assets/core/models.py`); a per-state `temperature` is never passed to the resolver
@@ -64,6 +65,24 @@ Model capabilities and delimiters are resolved declaratively via `ModelResolver`
 (`assets/core/models.py`), preferring user profiles in `~/.local/share/ask/models/`
 (overrideable via `custom_models_dir` in `config.json`) over built-in `assets/models/*.json`:
 
+- `effort_map`: maps each reasoning intent (`none`, `low`, `medium`, `high`) to
+  `{"effort": "<wire_label>", "max_tokens": <int|null>, "timeout": <seconds|null>}`
+  (plain string effort labels are also accepted).
+  - `max_tokens`: per-intent completion token budget (clamped to remaining context
+    room when `ctx.get_token_budget()` is available). Setting `null` removes the
+    artificial budget: base/router drivers omit `max_tokens` from the payload,
+    while Gemini/OpenRouter drivers clamp only to their output ceiling.
+  - `timeout`: non-blocking **soft timer** in seconds (`null` disables). Exceeding
+    it during an agent turn or evaluator call prints a console warning and fires a
+    Discord webhook alert (`alert_webhook_url` or `webhook_url`) without stopping
+    the running generation.
+  - **Budget-exhaustion retry:** On `finish_reason == "length"` in either agent
+    turns or evaluators, the truncated output is saved under
+    `~/.local/share/ask/eval_debug/` and the user is prompted for a new budget
+    (`int`, or `'none'`/`'null'` for unlimited). Confirming updates the active
+    custom profile (or clones the matched built-in profile into a model-specific
+    file in `custom_models_dir`) and retries immediately. Custom profiles always
+    precede built-ins, with exact/more-specific `match` patterns preferred over broad wildcards.
 - `tokens`: per-function delimiter pair-lists (`"reasoning"`, `"tool_call"`, `"scratch"`),
   supporting multiple tag formats per function, dual-purpose single tokens
   (`["<|tag|>", "<|tag|>"]`), or open-ended prefixes (`["<|tag|>", null]`).

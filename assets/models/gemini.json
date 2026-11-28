@@ -6,10 +6,10 @@
     "reasoning": ["none", "low", "medium", "high"]
   },
   "effort_map": {
-    "none": "none",
-    "low": "low",
-    "medium": "medium",
-    "high": "high"
+    "none": { "effort": "none", "max_tokens": 4096, "timeout": 30 },
+    "low": { "effort": "low", "max_tokens": 8192, "timeout": 60 },
+    "medium": { "effort": "medium", "max_tokens": 16384, "timeout": 120 },
+    "high": { "effort": "high", "max_tokens": 32768, "timeout": 300 }
   },
   "tokens": {
     "reasoning": [["<thought>", "</thought>"], ["<think>", "</think>"]],

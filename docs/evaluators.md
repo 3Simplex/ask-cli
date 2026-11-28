@@ -92,6 +92,23 @@ Add a `post_hooks` list via decorator kwargs or `config.json`:
 The built-in `webhook_notify` hook sends evaluator results to a Discord webhook
 as an embed; a per-evaluator `webhook_url` overrides the global fallback.
 
+## Budgets, Soft Timers & Retries
+
+- **Profile-backed defaults:** Evaluators resolve `max_tokens` and `soft_timeout`
+  from the active model profile's `effort_map.<reasoning>` entry (see
+  `docs/states.md`). Explicit `max_tokens` or `soft_timeout` values in
+  `@ask_evaluator(...)` or `config.json` (`evaluators.<name>.*`) override the
+  profile defaults.
+- **Inline reasoning cleanup:** `llm_eval_call` strips inline reasoning tags
+  (such as `<think>...</think>`) before parsing JSON responses.
+- **Budget exhaustion retry:** When `finish_reason == "length"` (or output is
+  truncated mid-reasoning), `llm_eval_call` writes `~/.local/share/ask/eval_debug/<name>_debug.json`
+  and prompts for an updated budget (`int` or `'none'`/`'null'` for unlimited),
+  saving it to `~/.local/share/ask/models/` and retrying.
+- **Soft-timer alerts:** When an evaluator exceeds `soft_timeout` seconds, a
+  console warning is printed and an alert embed is sent to `alert_webhook_url`
+  (falling back to evaluator/global `webhook_url`) without aborting the request.
+
 ## Built-in: Gold-Star Session Review
 
 `gold_star_eval` reviews a session log against a 5-criterion rubric (task
