@@ -116,6 +116,10 @@ class OpenAiCompatibleDriver(BaseApiDriver):
                     break
 
         # Fall back to provider config override or 8192 ceiling
-        ceiling = max_output or self.config.get("max_output_tokens", 8192)
-        payload["max_tokens"] = min(spec.max_tokens, ceiling)
+        ceiling = max_output or self.config.get("max_output_tokens")
+        if spec.max_tokens is not None:
+            eff_ceiling = ceiling if ceiling is not None else 8192
+            payload["max_tokens"] = min(spec.max_tokens, eff_ceiling)
+        elif ceiling is not None:
+            payload["max_tokens"] = ceiling
         return payload

@@ -80,9 +80,11 @@ class BaseApiDriver(ABC):
         `chat_template_kwargs`. Thinking-capable routers override this and
         forward the model-specific keys generically off the spec.
         """
-        return {
+        payload = {
             "messages": messages,
             "temperature": spec.temperature,
             "top_p": spec.top_p,
-            "max_tokens": spec.max_tokens,
         }
+        if spec.max_tokens is not None:
+            payload["max_tokens"] = spec.max_tokens
+        return payload

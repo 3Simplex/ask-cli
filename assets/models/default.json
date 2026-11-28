@@ -5,6 +5,9 @@
   "options": {
     "reasoning": ["none"]
   },
+  "effort_map": {
+    "none": { "effort": "none", "max_tokens": 4096, "timeout": 30 }
+  },
   "tokens": {
     "reasoning": [["<think>", "</think>"]],
     "tool_call": [["<tool_call>", "</tool_call>"]],
