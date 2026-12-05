@@ -630,15 +630,39 @@ class Agent:
         # for sampling (temperature, top_p, presence_penalty) and template kwargs; no
         # per-state sampling value is passed to resolve(). Drivers serialize the spec in
         # their own dialect, so no raw budget/intent key ever reaches an engine.
-        reasoning_intent = templated_state.get("reasoning", "none")
+        # Resolution happens at turn time against the currently matched model: an omitted
+        # intent falls back to the agent/model resolved default, and a declared level the
+        # current model does not offer is substituted with the nearest offered level
+        # (never 'none') — so one agent stays valid across backends and thread resume.
         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
         custom_models_dir = getattr(self.ctx, "custom_models_dir", None) if self.ctx else None
+        model_meta = self._resolve_model_meta()
+        if self.state_name in self.states or self.state_name in self.dynamic_states:
+            reasoning_intent, r_notes = ModelResolver.resolve_state_reasoning(
+                model_name=model_name,
+                state_reasoning=templated_state.get("reasoning"),
+                reasoning_options=self.profile.get("reasoning_options"),
+                model_meta=model_meta,
+                custom_models_dir=custom_models_dir,
+                state_name=self.state_name,
+            )
+            for note in r_notes:
+                journal = getattr(getattr(self, "ctx", None), "journal", None)
+                if journal:
+                    journal.record("REASONING_LEVEL_ADJUSTED", {"state": self.state_name, "note": note, "turn": getattr(self, "_turn_count", 0)})
+                try:
+                    from rich.console import Console
+                    Console().print(f"[yellow]reasoning:[/yellow] {note}")
+                except Exception:
+                    pass
+        else:
+            reasoning_intent = templated_state.get("reasoning", "none")
         spec = ModelResolver.resolve(
             model_target=model_name,
             reasoning_intent=reasoning_intent,
             remaining_tokens=(self.ctx.get_token_budget() if getattr(self.ctx, "get_token_budget", None) else 2048),
             safety_buffer=0,
-            model_meta=self._resolve_model_meta(),
+            model_meta=model_meta,
             custom_models_dir=custom_models_dir,
         )
         self._last_spec = spec
@@ -771,14 +795,24 @@ class Agent:
                             "Include 'set_state' to allow transitions out of this state."
                         )
                         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
-                        profile = ModelResolver.get_profile(model_name, custom_models_dir=custom_models_dir)
-                        reasoning_opts = profile.get("options", {}).get("reasoning", ["none", "low", "medium", "high"])
+                        r_meta = ModelResolver.resolve_reasoning_metadata(
+                            model_name,
+                            reasoning_options=self.profile.get("reasoning_options"),
+                            model_meta=self._resolve_model_meta(),
+                            custom_models_dir=custom_models_dir,
+                        )
+                        reasoning_opts = r_meta["levels"]
+                        default_r = r_meta["default"]
                         props["reasoning"]["enum"] = reasoning_opts
-                        default_r = "none" if "none" in reasoning_opts else reasoning_opts[0]
+                        level_desc = "; ".join(
+                            f"'{lvl}': {r_meta['descriptions'][lvl]}"
+                            for lvl in reasoning_opts if lvl in r_meta["descriptions"]
+                        )
                         props["reasoning"]["description"] = (
                             f"Optional cognitive reasoning effort for this state (defaults to '{default_r}' if omitted; "
                             f"allowed: {', '.join(reasoning_opts)}). 'none' disables thinking and uses the model's "
                             "non-thinking sampling defaults; higher levels increase reasoning effort automatically."
+                            + (f" When to use each level: {level_desc}." if level_desc else "")
                         )
                         if self.dynamic_ttl_override_enabled():
                             props["ttl_override"] = {

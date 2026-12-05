@@ -39,11 +39,21 @@ state definition works across every backend.
 - `system_prompt`: instructions while in this state (may include `{context}` refs)
 - `description`: presented in the `set_state` tool list — explain purpose and transition requirements
 - `allowed_tools`: which tools are available here
-- `reasoning`: cognitive intent for the state — one of `none`, `low`, `medium`, `high`
-  (default `none`). The model profile translates it: `supports_thinking` gates whether
+- `reasoning`: cognitive intent for the state — one of the levels the matched model
+  profile offers. Omitted or unsupported values are resolved at turn time against the
+  currently matched model, in this order: agent profile `reasoning_options.default`
+  (if offered) → model profile `options.reasoning_default` (if valid) → heuristic
+  (`none` when offered, else the first level). A declared level the current model does
+  not offer is **substituted** with the nearest offered level (ties prefer the higher
+  rung) and is never substituted to `none`, so a missing option never silently disables
+  reasoning; each adjustment prints a console note and journals `REASONING_LEVEL_ADJUSTED`.
+  The model profile translates the intent: `supports_thinking` gates whether
   thinking turns on at all, `effort_map` picks the wire effort label, and `sampling.thinking`
   vs `sampling.none` supplies temperature/top_p/presence_penalty. `effort_map` also
   carries per-intent token budgets (`max_tokens`) and soft-timer thresholds (`timeout`).
+  Resolution is per-turn, so a state definition stays valid across backends and thread
+  resume (dynamic states are stored with an omitted `reasoning` intentionally absent,
+  never baked in).
 - `temperature`: accepted for backward shape-compatibility but **no longer governs the wire
   value**. Sampling is profile-owned (`assets/models/*.json`, resolved by
   `assets/core/models.py`); a per-state `temperature` is never passed to the resolver
@@ -83,6 +93,16 @@ Model capabilities and delimiters are resolved declaratively via `ModelResolver`
     custom profile (or clones the matched built-in profile into a model-specific
     file in `custom_models_dir`) and retries immediately. Custom profiles always
     precede built-ins, with exact/more-specific `match` patterns preferred over broad wildcards.
+- `options.reasoning`: the levels this model accepts (the capability authority; the
+  `create_state` tool enum mirrors it after the agent overlay).
+- `options.reasoning_default`: the default reasoning intent when a state (or a
+  `create_state` call) omits one. Only consulted when the agent profile declares no
+  `reasoning_options.default`; an invalid value is ignored with a note.
+- `options.reasoning_descriptions`: `{level: text}` explaining when to use each level.
+  Keys must be levels the profile offers (invalid entries are ignored with a note);
+  text is concatenated into the `create_state` tool schema so the agent can choose
+  deliberately — keep entries concise. Overlaid per level by the agent profile's
+  `reasoning_options.descriptions` (see `docs/agents.md`).
 - `tokens`: per-function delimiter pair-lists (`"reasoning"`, `"tool_call"`, `"scratch"`),
   supporting multiple tag formats per function, dual-purpose single tokens
   (`["<|tag|>", "<|tag|>"]`), or open-ended prefixes (`["<|tag|>", null]`).

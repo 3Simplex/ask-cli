@@ -185,3 +185,47 @@ def parse_ttl_override_entry(raw: Any, default_priority: int) -> Tuple[Optional[
         prio = prio_raw if (isinstance(prio_raw, int) and not isinstance(prio_raw, bool)) else default_priority
         return coerce_ttl_turns(ttl_raw), prio
     return coerce_ttl_turns(raw), default_priority
+
+
+# --- Reasoning-level helpers (model-profile reasoning metadata) ---
+
+CANONICAL_REASONING_LEVELS = ("none", "low", "medium", "high")
+
+
+def _reasoning_rank(level: Any) -> int:
+    """Ladder rank for distance math; unknown levels rank above all canonical ones."""
+    try:
+        return CANONICAL_REASONING_LEVELS.index(level)
+    except ValueError:
+        return len(CANONICAL_REASONING_LEVELS)
+
+
+def canonical_reasoning_levels(raw: Any) -> List[str]:
+    """Coerce a raw reasoning-level list into unique, ladder-ordered levels.
+
+    Canonical levels (none < low < medium < high) keep ladder order regardless of
+    declaration order; non-canonical string levels are preserved after the
+    canonical ones in first-seen order. Non-string and empty entries are dropped.
+    """
+    if not isinstance(raw, (list, tuple)):
+        return []
+    seen: List[str] = []
+    for item in raw:
+        if isinstance(item, str) and item and item not in seen:
+            seen.append(item)
+    canon = [level for level in CANONICAL_REASONING_LEVELS if level in seen]
+    extra = [level for level in seen if level not in CANONICAL_REASONING_LEVELS]
+    return canon + extra
+
+
+def nearest_reasoning_level(level: Any, available: List[str], exclude_none: bool = True) -> Optional[str]:
+    """Closest supported level to `level` along the canonical ladder; ties prefer the
+    higher rung. With exclude_none (default) the result is never 'none' — 'none' is
+    never a substitution target, so a missing level never silently disables reasoning.
+    Returns None when no candidate remains.
+    """
+    candidates = [l for l in available if l and (l != "none" or not exclude_none)]
+    if not candidates:
+        return None
+    target = _reasoning_rank(level)
+    return min(candidates, key=lambda l: (abs(_reasoning_rank(l) - target), -_reasoning_rank(l)))
