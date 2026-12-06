@@ -12,6 +12,21 @@ from assets.apis.base import BaseApiDriver
 @ask_api(name="freetoken-router", description="Driver for FreeToken inference daemon")
 class FreeTokenDriver(BaseApiDriver):
 
+    def get_wire_api(self) -> str:
+        raw = str(self.config.get("wire_api") or "responses").strip().lower()
+        return "chat_completions" if raw in ("chat_completions", "chat-completions", "completions") else "responses"
+
+    def format_responses_payload(self, messages: list, spec, tools=None) -> Dict[str, Any]:
+        payload = super().format_responses_payload(messages, spec, tools=tools)
+        if spec.presence_penalty is not None:
+            payload["presence_penalty"] = spec.presence_penalty
+        if spec.supports_thinking:
+            if spec.template_kwargs:
+                payload["chat_template_kwargs"] = dict(spec.template_kwargs)
+            if spec.reasoning_effort and spec.reasoning_effort != "none":
+                payload["reasoning"] = {"effort": spec.reasoning_effort}
+        return payload
+
     def _control_url(self) -> str:
         return self.config.get("control_base", "http://localhost:1900")
 

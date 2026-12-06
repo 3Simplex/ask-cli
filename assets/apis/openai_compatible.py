@@ -97,10 +97,7 @@ class OpenAiCompatibleDriver(BaseApiDriver):
         # Fallback to config override if specified, otherwise a standard baseline
         return self.config.get("max_tokens", 8192)
 
-    def format_completion_payload(self, messages: list, spec) -> Dict[str, Any]:
-        payload = super().format_completion_payload(messages, spec)
-
-        # Look up model's generation output limit from OpenRouter metadata if available
+    def _resolve_output_ceiling(self):
         model_name = self.ctx.config.get("model", "") if self.ctx else ""
         max_output = None
 
@@ -115,11 +112,24 @@ class OpenAiCompatibleDriver(BaseApiDriver):
                         max_output = int(m["max_completion_tokens"])
                     break
 
-        # Fall back to provider config override or 8192 ceiling
-        ceiling = max_output or self.config.get("max_output_tokens")
+        return max_output or self.config.get("max_output_tokens")
+
+    def format_completion_payload(self, messages: list, spec) -> Dict[str, Any]:
+        payload = super().format_completion_payload(messages, spec)
+        ceiling = self._resolve_output_ceiling()
         if spec.max_tokens is not None:
             eff_ceiling = ceiling if ceiling is not None else 8192
             payload["max_tokens"] = min(spec.max_tokens, eff_ceiling)
         elif ceiling is not None:
             payload["max_tokens"] = ceiling
+        return payload
+
+    def format_responses_payload(self, messages: list, spec, tools=None) -> Dict[str, Any]:
+        payload = super().format_responses_payload(messages, spec, tools=tools)
+        ceiling = self._resolve_output_ceiling()
+        if spec.max_tokens is not None:
+            eff_ceiling = ceiling if ceiling is not None else 8192
+            payload["max_output_tokens"] = min(spec.max_tokens, eff_ceiling)
+        elif ceiling is not None:
+            payload["max_output_tokens"] = ceiling
         return payload

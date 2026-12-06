@@ -27,21 +27,22 @@ from assets.core.validation import validate_context_providers, parse_ttl_overrid
         },
         "context_providers": {
             "type": "object",
-            "description": "Variables injected into this state's system_prompt at runtime. Each provider can be:\n"
-                        "- Shell command: {\"command\": \"shell cmd\", \"refresh\": \"always|state_change\", \"cache_ttl\": <int>}\n"
-                        "- HTTP API: {\"type\": \"api\", \"url\": \"https://...\", \"method\": \"GET\", \"refresh\": \"always|state_change\", \"cache_ttl\": <int>}\n"
-                        "Note: Shell commands run in CWD. Fast-changing data should use 'always'; static references should use 'state_change'; Optionally include a time based refresh cache_ttl: int value."
+            "description": "Optional runtime context providers (omit when no providers are needed; defaults to none). Each provider can be:\n"
+                        "- Shell command: {\"command\": \"shell cmd\", \"refresh\": \"always|state_change\", \"placement\": \"context|system\", \"cache_ttl\": <int>, \"max_chars\": <int>}\n"
+                        "- HTTP API: {\"type\": \"api\", \"url\": \"https://...\", \"method\": \"GET\", \"refresh\": \"always|state_change\", \"placement\": \"context|system\", \"cache_ttl\": <int>}\n"
+                        "Note: Shell commands run in CWD. Per-provider defaults when omitted: refresh='first_turn', cache_ttl=0 (no caching), and placement='context' when refresh='always' or unreferenced in system_prompt (static references can use 'state_change' + 'system'). Context snapshots are harness-managed and have no expiration ttl. Optionally include a time based refresh cache_ttl: int value."
         },
         "reasoning": {
             "type": "string",
             "enum": ["none", "low", "medium", "high"],
-            "description": "Cognitive reasoning effort needed for this state: 'none' for direct reflex or tool-running tasks, up to 'high' for complex analysis or planning. Model sampling parameters are configured automatically by the harness."
+            "description": "Optional cognitive reasoning effort needed for this state (defaults to 'none' if omitted). 'none' disables thinking and uses the model's non-thinking sampling defaults; 'low' to 'high' increase reasoning effort for analysis or planning. Model sampling parameters are configured automatically by the harness."
         },
         "system_prompt": {
             "type": "string",
-            "description": "The exact operational instructions for this state. Every context_provider MUST be referenced using {variable_name} syntax. Providers supply the raw context; the prompt directs how to interpret it without duplicating effort."
+            "description": "The exact operational instructions for this state. Every declared context_provider MUST be referenced using {variable_name} syntax. Providers supply the raw context; the prompt directs how to interpret it without duplicating effort."
         }
-    }
+    },
+    required=["name", "allowed_tools", "description", "system_prompt"],
 )
 async def create_state_handler(ctx, agent, args, internal_msgs=None):
     name = args.get("name", "")
@@ -72,12 +73,14 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
         args.get("context_providers"), "context_providers"
     )
 
+    raw_reasoning = args.get("reasoning")
+    reasoning_val = raw_reasoning.strip() if isinstance(raw_reasoning, str) and raw_reasoning.strip() else "none"
     # Build the state config without model-specific floats or token budgets
     state_config = {
         "allowed_tools": list(raw_allowed_tools),
         "system_prompt": args.get("system_prompt", ""),
         "context_providers": providers,
-        "reasoning": args.get("reasoning", "none"),
+        "reasoning": reasoning_val,
         "description": args.get("description", ""),
     }
 
@@ -91,16 +94,28 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
                 f"Note: ttl_override arrived as {type(raw_ttl_override).__name__} and was ignored."
             )
         else:
+            valid_ttl_targets = {"reasoning", "tool_result"} | agent_tools
             clean_ttl = {}
+            ignored_ttl_keys = []
             for k, v in raw_ttl_override.items():
                 if not isinstance(k, str) or not k:
+                    continue
+                if k not in valid_ttl_targets:
+                    ignored_ttl_keys.append(k)
                     continue
                 ttl_val, prio = parse_ttl_override_entry(v, default_priority=2)
                 if isinstance(v, (list, tuple, dict)):
                     clean_ttl[k] = [ttl_val, prio]
                 else:
                     clean_ttl[k] = ttl_val
-            state_config["ttl_override"] = clean_ttl
+            if clean_ttl:
+                state_config["ttl_override"] = clean_ttl
+            if ignored_ttl_keys:
+                ttl_note = (
+                    f"Note: ttl_override keys {ignored_ttl_keys} were ignored "
+                    "(only 'reasoning', 'tool_result', and toolkit tools are valid; "
+                    "context_providers and context_snapshots are harness-managed)."
+                )
 
     if name in agent.dynamic_states:
         expire_state_blocks(internal_msgs, name, include_scoped_tools=True)

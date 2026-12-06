@@ -1,6 +1,6 @@
 # assets/core/registry.py
 from dataclasses import dataclass, field
-from typing import Any, Literal
+from typing import Any, List, Literal, Optional
 
 # --- REGISTRIES ---
 TOOL_REGISTRY = {}
@@ -22,7 +22,7 @@ class EvalResult:
         return self.status in ("PASS", "SCORED")
 
 # --- DECORATORS ---
-def ask_tool(name: str, description: str, schema_properties: dict):
+def ask_tool(name: str, description: str, schema_properties: dict, required: Optional[List[str]] = None):
     """Decorator to register a tool."""
     def decorator(func):
         TOOL_REGISTRY[name] = {
@@ -35,7 +35,7 @@ def ask_tool(name: str, description: str, schema_properties: dict):
                     "parameters": {
                         "type": "object",
                         "properties": schema_properties,
-                        "required": list(schema_properties.keys())
+                        "required": list(schema_properties.keys()) if required is None else list(required)
                     }
                 }
             }

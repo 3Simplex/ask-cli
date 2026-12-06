@@ -16,7 +16,7 @@ from assets.agent import Agent, scrub_hallucinated_ids
 from assets.core.blocks import ContentBlock, tick_turn_blocks
 from assets.core.journal import EventJournal
 from assets.core.media import build_media_part, content_char_estimate, content_to_text_summary
-from assets.core.eval_runner import post_with_soft_timer, prompt_for_budget_retry, write_debug_dump
+from assets.core.eval_runner import post_with_soft_timer, prompt_for_budget_retry, write_debug_dump, parse_wire_response
 from assets.core.models import ModelResolver
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
 
@@ -139,16 +139,23 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
     name = tc['function']['name']
     console.print(f"[dim]  → Running: {name}...[/dim]")
     journal = getattr(ctx, "journal", None)
+    raw_args = (tc.get("function") or {}).get("arguments", "")
     if journal:
         journal.record("TOOL_DISPATCH", {
-            "call_id": tc.get("id"), "tool": name, "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
+            "call_id": tc.get("id"),
+            "tool": name,
+            "arguments": str(raw_args)[:500],
+            "state": agent.state_name,
+            "turn": getattr(agent, "_turn_count", 0),
         })
     try:
         tc_args = json.loads(tc['function']['arguments'])
     except:
         tc_args = {}
+    tool_status = "ok"
     try:
         if name not in TOOL_REGISTRY:
+            tool_status = "unknown_tool"
             allowed = [t for t in agent.profile.get("tools", []) if agent.is_tool_allowed(t)]
             ret_msg = {
                 "role": "tool",
@@ -160,6 +167,7 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
                 ),
             }
         elif not agent.is_tool_allowed(name):
+            tool_status = "denied"
             console.print(f"[bold red]  ✖ Denied: {name} is not permitted in state '{agent.state_name}'.[/bold red]")
             ret_msg = {
                 "role": "tool",
@@ -215,13 +223,22 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
                     b["remaining_turns"] = None
                     b["expired"] = False
     except Exception as e:
+        tool_status = "error"
         ret_msg = {"role": "tool", "tool_call_id": tc['id'], "name": name, "content": f"Tool Execution Error: {str(e)}"}
 
     content_chars = content_char_estimate(ret_msg.get("content", ""))
     if journal:
-        journal.record("TOOL_RESULT", {
-            "call_id": tc.get("id"), "tool": name, "result_chars": content_chars, "state": agent.state_name, "turn": getattr(agent, "_turn_count", 0)
-        })
+        result_event = {
+            "call_id": tc.get("id"),
+            "tool": name,
+            "status": tool_status,
+            "result_chars": content_chars,
+            "state": agent.state_name,
+            "turn": getattr(agent, "_turn_count", 0),
+        }
+        if tool_status != "ok":
+            result_event["error_preview"] = content_to_text_summary(ret_msg.get("content", ""))[:200]
+        journal.record("TOOL_RESULT", result_event)
     return ret_msg
 
 
@@ -757,6 +774,8 @@ async def main():
                     internal_msgs = loaded.get("messages", [])
                     if "media_permissions" in loaded and isinstance(loaded["media_permissions"], dict):
                         ctx.media_permissions = dict(loaded["media_permissions"])
+                    if "context_hashes" in loaded and isinstance(loaded["context_hashes"], dict):
+                        agent._last_context_hashes = dict(loaded["context_hashes"])
                     if internal_msgs and agent.gc_active():
                         live_ids = {m.get("id") for m in internal_msgs if not m.get("gc") and not m.get("tombstone")}
                         for m in internal_msgs:
@@ -843,7 +862,7 @@ async def main():
 
     with open(latest_file, 'w') as f:
         # Save the model to the thread state
-        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}) }, f, indent=2)
+        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
 
     turn_count = 0
 
@@ -859,11 +878,12 @@ async def main():
             else:
                 break
 
-        # Proactively measure tokens before building the system prompt
+        fresh_ctx = await agent._resolve_context()
+        agent.sync_context_snapshots(internal_msgs, fresh_ctx)
+
+        # Proactively measure tokens after syncing context snapshots
         if ctx.config.get("model"):
             await ctx.measure_tokens(internal_msgs, state_name=agent.state_name)
-
-        fresh_ctx = await agent._resolve_context()
 
         while True:
             # Pass internal_msgs directly — agent handles ID injection inline
@@ -878,6 +898,8 @@ async def main():
             soft_timeout = getattr(last_spec, "soft_timeout", None)
             reasoning_intent = getattr(last_spec, "reasoning_intent", "none")
             hard_timeout = max(1.0, defaults.get(ctx.config, "timeout") / 1000.0)
+            driver = getattr(ctx, "driver", None)
+            endpoint_path = driver.endpoint_path() if (driver and hasattr(driver, "endpoint_path")) else "/chat/completions"
 
             with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...", style="cyan"), transient=True) as live:
                 ctx._active_live = live
@@ -900,6 +922,7 @@ async def main():
                                 model_name=model or "",
                                 reasoning_intent=reasoning_intent,
                                 input_data={"state": agent.state_name},
+                                endpoint_path=endpoint_path,
                             )
 
                             # If model is still loading weights into VRAM, wait and retry
@@ -916,12 +939,9 @@ async def main():
 
                             r.raise_for_status()
                             response_data = r.json()
-                            choice0 = response_data['choices'][0]
-                            response_msg = choice0['message']
-                            finish_reason = choice0.get('finish_reason')
-
-                            if "usage" in response_data:
-                                ctx.current_tokens = response_data["usage"].get("total_tokens", ctx.current_tokens)
+                            response_msg, finish_reason, total_tokens = parse_wire_response(response_data, driver=driver)
+                            if total_tokens is not None:
+                                ctx.current_tokens = total_tokens
                             break
 
                         except requests.exceptions.RequestException as e:
@@ -1059,27 +1079,51 @@ async def main():
                 visible_to_user=False,
                 expired=reasoning_expired,
             )))
+        ignored_tool_calls = [
+            tc for tc in tool_calls
+            if (tc.get("function") or {}).get("name") == "context_snapshot"
+        ]
+        if ignored_tool_calls:
+            tool_calls = [
+                tc for tc in tool_calls
+                if (tc.get("function") or {}).get("name") != "context_snapshot"
+            ]
         if tool_calls:
             ast_msg["tool_calls"] = tool_calls
 
         journal = getattr(ctx, "journal", None)
         if journal:
+            for tc in ignored_tool_calls:
+                fn = tc.get("function") or {}
+                journal.record("TOOL_CALL_IGNORED", {
+                    "id": ast_msg["id"],
+                    "call_id": tc.get("id"),
+                    "tool": fn.get("name", ""),
+                    "arguments": str(fn.get("arguments", ""))[:500],
+                    "reason": "synthetic_context_snapshot",
+                    "state": agent.state_name,
+                    "turn": getattr(agent, "_turn_count", 0),
+                })
             journal.record("ASSISTANT_REPLY", {
                 "id": ast_msg["id"],
                 "state": agent.state_name,
                 "tool_calls_count": len(tool_calls),
+                "ignored_tool_calls_count": len(ignored_tool_calls),
                 "content_chars": len(raw_content),
                 "reasoning_chars": len(raw_reasoning),
                 "finish_reason": finish_reason,
                 "turn": getattr(agent, "_turn_count", 0),
             })
 
-        # Tick prior turn-based TTL blocks before appending this turn's message so
-        # ttl=1 blocks authored on this turn remain live for the next API call.
-        tick_turn_blocks(internal_msgs, agent.state_name)
+        has_visible_content = bool(ast_msg["content"].strip()) if isinstance(ast_msg["content"], str) else bool(ast_msg["content"])
+        drop_empty_ignored_msg = bool(ignored_tool_calls and not has_visible_content and not tool_calls)
+        if not drop_empty_ignored_msg:
+            # Tick prior turn-based TTL blocks before appending this turn's message so
+            # ttl=1 blocks authored on this turn remain live for the next API call.
+            tick_turn_blocks(internal_msgs, agent.state_name)
 
-        # 1. APPEND THE MESSAGE TO THE THREAD
-        internal_msgs.append(ast_msg)
+            # 1. APPEND THE MESSAGE TO THE THREAD
+            internal_msgs.append(ast_msg)
 
         # 2. PRINT TEXT TO CONSOLE
         if ast_msg["content"]:
@@ -1089,7 +1133,7 @@ async def main():
             clean_display = clean_display.strip()
             if clean_display:
                 console.print(Markdown(clean_display))
-        elif not tool_calls:
+        elif not tool_calls and not drop_empty_ignored_msg:
             console.print(
                 f"[dim yellow]⚠ Assistant returned empty content "
                 f"(finish_reason={finish_reason or 'unknown'}, reasoning_chars={len(raw_reasoning)}).[/dim yellow]"
@@ -1107,14 +1151,14 @@ async def main():
 
             # Persist state alongside messages
             with open(latest_file, 'w') as f:
-                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}) }, f, indent=2)
+                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
 
             console.print("[bold green]✅ Tools completed.[/bold green]\n")
             continue
 
         # 4. IF NO TOOLS, SAVE FINAL STATE AND BREAK
         with open(latest_file, 'w') as f:
-            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}) }, f, indent=2)
+            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
         break
 
 if __name__ == "__main__":

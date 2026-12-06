@@ -4,6 +4,8 @@ import json
 import time
 import copy
 import asyncio
+import hashlib
+import uuid
 import subprocess
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
@@ -18,7 +20,7 @@ from .core.validation import (
     parse_ttl_override_entry,
     coerce_cache_ttl,
 )
-from .core.blocks import project_blocks_for_state, project_reasoning_for_state, expire_state_blocks
+from .core.blocks import ContentBlock, project_blocks_for_state, project_reasoning_for_state, expire_state_blocks
 
 # --- gc ID-hallucination scrub (whitelist form; gate mirrored at call sites) ---
 _ID_BRACKETED = re.compile(r"\[(?P<tok>(?:usr|ast|msg)_[0-9a-f]{6}|sys)\] ?")
@@ -58,14 +60,25 @@ def scrub_hallucinated_ids(content, live_ids):
 
 
 class Agent:
-    async def _resolve_cmd(self, cmd: str) -> str:
+    def _truncate_provider_output(self, text: str, max_chars: Optional[int] = None) -> str:
+        if isinstance(max_chars, int) and not isinstance(max_chars, bool) and max_chars > 0:
+            cap = max_chars
+        else:
+            ctx = getattr(self, "ctx", None)
+            budget = ctx.get_token_budget() if (ctx and hasattr(ctx, "get_token_budget")) else 8000
+            cap = min(max(500, int(budget * 2.5)), 24000)
+        if len(text) > cap:
+            return text[:cap] + f"\n[TRUNCATED: {len(text) - cap} chars omitted]"
+        return text
+
+    async def _resolve_cmd(self, cmd: str, max_chars: Optional[int] = None) -> str:
         if not cmd: return ""
         try:
             result = await asyncio.to_thread(
                 subprocess.check_output,
                 cmd, shell=True, stderr=subprocess.DEVNULL, text=True, timeout=10
             )
-            return result.strip()
+            return self._truncate_provider_output(result.strip(), max_chars=max_chars)
         except Exception as e:
             return f"[cmd_error] {e}"
 
@@ -73,6 +86,7 @@ class Agent:
         import requests
         url = cfg.get("url", cfg.get("endpoint", ""))
         if not url: return ""
+        max_chars = cfg.get("max_chars")
 
         # If it's a relative path, assume it's for the local LLM server
         if url.startswith("/"):
@@ -105,7 +119,8 @@ class Agent:
                     else:
                         return ""
 
-            return str(data) if data is not None else ""
+            out = str(data) if data is not None else ""
+            return self._truncate_provider_output(out, max_chars=max_chars)
         except Exception as e:
             return f"[api_error] {e}"
 
@@ -130,6 +145,24 @@ class Agent:
             self._state_commands.get(self.state_name, {}),
             validated_dynamic_providers
         )
+
+        desc_template = str((getattr(self, "profile", None) or {}).get("description", ""))
+        state_cfg = dynamic_state_cfg or (getattr(self, "states", None) or {}).get(self.state_name, {}) or {}
+        state_template = str(state_cfg.get("system_prompt", ""))
+
+        placements: Dict[str, str] = {}
+        for key, cfg in all_providers.items():
+            if not isinstance(cfg, dict):
+                continue
+            explicit = cfg.get("placement")
+            if explicit in ("system", "context"):
+                placements[key] = explicit
+            elif cfg.get("refresh") == "always":
+                placements[key] = "context"
+            elif f"{{{key}}}" in desc_template or f"{{{key}}}" in state_template:
+                placements[key] = "system"
+            else:
+                placements[key] = "context"
 
         async def resolve_one(key, cfg):
             if not isinstance(cfg, dict):
@@ -157,7 +190,7 @@ class Agent:
             # 3. Execute & cache
             if should_run:
                 if ptype == "shell":
-                    val = await self._resolve_cmd(cfg.get("command", ""))
+                    val = await self._resolve_cmd(cfg.get("command", ""), max_chars=cfg.get("max_chars"))
                 elif ptype == "api":
                     val = await self._resolve_api(cfg)
                 else:
@@ -171,12 +204,110 @@ class Agent:
         results = await asyncio.gather(*tasks)
 
         # Build the final dict and inject in-memory runtime variables
+        self._context_placements = placements
+        self._context_configs = all_providers
         final_context = {k: v for k, v in results}
         final_context["current_tokens"] = str(getattr(self.ctx, "current_tokens", 0))
         final_context["max_context"] = str(getattr(self.ctx, "max_tokens", 8192))
         final_context["current_model"] = str(self.ctx.config.get("model", "unknown"))
 
         return final_context
+
+    def sync_context_snapshots(self, internal_msgs: Optional[list], fresh_ctx: Optional[dict]) -> Optional[Dict[str, Any]]:
+        """Append a single coalesced context snapshot for any changed context-placed provider.
+
+        Unchanged providers age naturally in place (preserving KV prefix cache).
+        """
+        if internal_msgs is None or not isinstance(fresh_ctx, dict):
+            return None
+
+        placements = getattr(self, "_context_placements", None) or {}
+        configs = getattr(self, "_context_configs", None) or {}
+        hashes = getattr(self, "_last_context_hashes", None)
+        if hashes is None:
+            hashes = {}
+            self._last_context_hashes = hashes
+
+        changed: Dict[str, str] = {}
+        new_hashes: Dict[str, str] = {}
+        for key, place in placements.items():
+            if place != "context" or key not in fresh_ctx:
+                continue
+            val = str(fresh_ctx.get(key, ""))
+            digest = hashlib.sha256(val.encode("utf-8", errors="replace")).hexdigest()
+            if hashes.get(key) != digest:
+                changed[key] = val
+                new_hashes[key] = digest
+
+        if not changed:
+            return None
+
+        hashes.update(new_hashes)
+        for prev in internal_msgs:
+            if prev.get("gc") or prev.get("tombstone") or prev.get("role") != "context":
+                continue
+            prev_providers = prev.get("providers") or []
+            for blk in prev.get("blocks") or []:
+                if blk.get("expired"):
+                    continue
+                blk_provider = blk.get("provider")
+                if not blk_provider:
+                    content = blk.get("content")
+                    if isinstance(content, str) and content.startswith("["):
+                        header = content.split("\n", 1)[0]
+                        if header.endswith("]"):
+                            blk_provider = header[1:-1]
+                    if not blk_provider and len(prev_providers) == 1:
+                        blk_provider = prev_providers[0]
+                if blk_provider in changed:
+                    blk["expired"] = True
+
+        blocks = []
+        sections = []
+        for key, val in changed.items():
+            section = f"[{key}]\n{val}"
+            sections.append(section)
+            blocks.append({
+                "type": "tool_result",
+                "provider": key,
+                "content": section + "\n\n",
+                "states": None,
+                "ttl": None,
+                "origin_state": getattr(self, "state_name", "none"),
+                "extension": "context_provider",
+                "visible_to_user": False,
+                "expired": False,
+                "remaining_turns": None,
+            })
+
+        snapshot_msg = {
+            "id": f"ctx_{uuid.uuid4().hex[:6]}",
+            "role": "context",
+            "synthetic_context": True,
+            "call_id": f"call_ctx_{uuid.uuid4().hex[:8]}",
+            "providers": list(changed.keys()),
+            "origin_state": getattr(self, "state_name", "none"),
+            "gc": False,
+            "content": "\n\n".join(sections),
+            "blocks": blocks,
+        }
+
+        # Keep an unanswered user query as the final prompt turn when entering from user input
+        if internal_msgs and internal_msgs[-1].get("role") == "user":
+            internal_msgs.insert(len(internal_msgs) - 1, snapshot_msg)
+        else:
+            internal_msgs.append(snapshot_msg)
+        journal = getattr(getattr(self, "ctx", None), "journal", None)
+        if journal:
+            journal.record("CONTEXT_SNAPSHOT_INJECTED", {
+                "id": snapshot_msg["id"],
+                "call_id": snapshot_msg["call_id"],
+                "providers": snapshot_msg["providers"],
+                "content_chars": len(snapshot_msg["content"]),
+                "state": getattr(self, "state_name", "none"),
+                "turn": getattr(self, "_turn_count", 0),
+            })
+        return snapshot_msg
 
     def gc_active(self) -> bool:
         """True iff the active state grants the gc tool (static or dynamic)."""
@@ -298,7 +429,7 @@ class Agent:
             return messages
 
         for m in messages:
-             if m.get("gc"):
+             if m.get("gc") or m.get("synthetic_context") or m.get("role") == "context":
                  continue
              mid = m.get("id")
              content = m.get("content")
@@ -352,6 +483,9 @@ class Agent:
         self._last_state = None
         self._turn_count = 0
         self._context_cache = {}
+        self._last_context_hashes = {}
+        self._context_placements = {}
+        self._context_configs = {}
 
         with open(profile_path) as f:
             self.profile = json.load(f)
@@ -457,6 +591,12 @@ class Agent:
 
         messages = paired_msgs
 
+        placements = getattr(self, "_context_placements", None) or {}
+        sys_ctx = dict(fresh_ctx)
+        for key, place in placements.items():
+            if place == "context" and key in sys_ctx:
+                sys_ctx[key] = f"[Provided in context snapshot: {key}]"
+
         def _safe_format(text, ctx_data):
             def _repl(m):
                 k = m.group(1)
@@ -479,7 +619,7 @@ class Agent:
             templated_state = {"reasoning": "none"}
         else:
             raw_state = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name, {})
-            templated_state = _apply_templates(raw_state, fresh_ctx)
+            templated_state = _apply_templates(raw_state, sys_ctx)
             state_tools = templated_state.get("allowed_tools", [])
             agent_whitelist = self.profile.get("tools", [])
             tools_whitelist = [t for t in state_tools if t in agent_whitelist]
@@ -516,6 +656,28 @@ class Agent:
                 )
                 if not visible_text and not reasoning_text and not m.get("tool_calls") and not is_tool:
                     continue
+                if m.get("role") == "context" and isinstance(m.get("providers"), list):
+                    live_providers = []
+                    for idx, b in enumerate(m["blocks"]):
+                        if b.get("expired"):
+                            continue
+                        allowed_states = b.get("states")
+                        if allowed_states is not None and self.state_name not in allowed_states:
+                            continue
+                        if b.get("ttl") == "state_exit" and b.get("origin_state") != self.state_name:
+                            continue
+                        p_name = b.get("provider")
+                        if not p_name:
+                            b_content = b.get("content")
+                            if isinstance(b_content, str) and b_content.startswith("["):
+                                header = b_content.split("\n", 1)[0]
+                                if header.endswith("]"):
+                                    p_name = header[1:-1]
+                            if not p_name and len(m["blocks"]) == len(m["providers"]):
+                                p_name = m["providers"][idx]
+                        if p_name and p_name not in live_providers:
+                            live_providers.append(p_name)
+                    m["providers"] = live_providers
                 m["content"] = visible_text
                 if reasoning_text:
                     m["reasoning_content"] = reasoning_text
@@ -544,7 +706,7 @@ class Agent:
             clean_base_raw = raw_content.split("### STATE ARCHITECTURE")[0].split("### ACTIVE EXTENSIONS")[0].strip()
 
             # 3. Format safely on the clean template
-            clean_base = _safe_format(clean_base_raw, fresh_ctx)
+            clean_base = _safe_format(clean_base_raw, sys_ctx)
 
             # ONLY inject the tool glossary if interactive mode is ON
             if interactive:
@@ -610,13 +772,21 @@ class Agent:
                         )
                         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
                         profile = ModelResolver.get_profile(model_name, custom_models_dir=custom_models_dir)
-                        props["reasoning"]["enum"] = profile.get("options", {}).get("reasoning", ["none", "low", "medium", "high"])
+                        reasoning_opts = profile.get("options", {}).get("reasoning", ["none", "low", "medium", "high"])
+                        props["reasoning"]["enum"] = reasoning_opts
+                        default_r = "none" if "none" in reasoning_opts else reasoning_opts[0]
+                        props["reasoning"]["description"] = (
+                            f"Optional cognitive reasoning effort for this state (defaults to '{default_r}' if omitted; "
+                            f"allowed: {', '.join(reasoning_opts)}). 'none' disables thinking and uses the model's "
+                            "non-thinking sampling defaults; higher levels increase reasoning effort automatically."
+                        )
                         if self.dynamic_ttl_override_enabled():
                             props["ttl_override"] = {
                                 "type": "object",
                                 "description": (
-                                    "Optional per-target TTL overrides active in this dynamic state. "
-                                    "Keys may be 'reasoning', 'tool_result' (catch-all), or toolkit tool names; "
+                                    "Optional per-target TTL overrides active only while in this dynamic state "
+                                    "(omit to inherit agent defaults). Keys may be 'reasoning', 'tool_result' "
+                                    "(catch-all), or toolkit tool names — never context_providers or context_snapshots; "
                                     "values may be integer >= 0 (0 expires immediately at turn end), null, or [ttl, priority]."
                                 ),
                             }
@@ -629,21 +799,80 @@ class Agent:
         # Inject IDs inline into messages (for gc tool)
         messages = self._inject_ids_inline(messages)
 
-        driver = getattr(self.ctx, "driver", None)
-        if driver is not None:
-            payload = driver.format_completion_payload(messages, spec)
-        else:
-            payload = {
-                "messages": messages,
-                "model": model_name,
-                "temperature": spec.temperature,
-                "top_p": spec.top_p,
-                "max_tokens": spec.max_tokens,
-            }
+        def _fold_context_into_users(msgs):
+            pending = []
+            out = []
+            for msg in msgs:
+                if msg.get("role") == "context":
+                    txt = str(msg.get("content") or "").strip()
+                    if txt:
+                        pending.append(txt)
+                    continue
+                out.append(msg)
+            if not pending:
+                return out
+            block_text = "<acquired_context>\n" + "\n\n".join(pending) + "\n</acquired_context>"
+            last_user_idx = next((i for i in range(len(out) - 1, -1, -1) if out[i].get("role") == "user"), None)
+            if last_user_idx is not None:
+                u_msg = out[last_user_idx]
+                u_content = u_msg.get("content", "")
+                if isinstance(u_content, list):
+                    u_msg["content"] = list(u_content) + [{"type": "text", "text": block_text}]
+                elif isinstance(u_content, str) and u_content:
+                    u_msg["content"] = f"{u_content}\n\n{block_text}"
+                else:
+                    u_msg["content"] = block_text
+            else:
+                out.append({"role": "user", "content": block_text})
+            return out
 
-        if tools:
-            payload["tools"] = tools
-            payload["tool_choice"] = "auto"
+        driver = getattr(self.ctx, "driver", None)
+        wire_api = driver.get_wire_api() if (driver and hasattr(driver, "get_wire_api")) else "chat_completions"
+        supports_syn_tool = bool(getattr(driver, "supports_synthetic_tool_context", True)) if driver else True
+        if not (interactive and supports_syn_tool):
+            messages = _fold_context_into_users(messages)
+
+        if driver is not None and wire_api == "responses" and hasattr(driver, "format_responses_payload"):
+            payload = driver.format_responses_payload(messages, spec, tools=tools or None)
+        else:
+            expanded = []
+            for msg in messages:
+                if msg.get("role") == "context":
+                    call_id = msg.get("call_id") or f"call_ctx_{len(expanded)}"
+                    expanded.append({
+                        "role": "assistant",
+                        "content": "",
+                        "tool_calls": [{
+                            "id": call_id,
+                            "type": "function",
+                            "function": {
+                                "name": "context_snapshot",
+                                "arguments": json.dumps({"providers": msg.get("providers") or []}),
+                            },
+                        }],
+                    })
+                    expanded.append({
+                        "role": "tool",
+                        "tool_call_id": call_id,
+                        "name": "context_snapshot",
+                        "content": str(msg.get("content") or "").strip(),
+                    })
+                else:
+                    expanded.append(msg)
+            messages = expanded
+            if driver is not None:
+                payload = driver.format_completion_payload(messages, spec)
+            else:
+                payload = {
+                    "messages": messages,
+                    "model": model_name,
+                    "temperature": spec.temperature,
+                    "top_p": spec.top_p,
+                    "max_tokens": spec.max_tokens,
+                }
+            if tools:
+                payload["tools"] = tools
+                payload["tool_choice"] = "auto"
 
         return payload
 

@@ -1,10 +1,11 @@
 {
   "name": "dev",
-  "description": "A specialized software development agent for ~/src/flakes/ask-cli, an agentic harness.\n\n## Documentation ##\n{docs_index}\n\nDocs are NOT inlined, refference the specific `docs/*.md` named above on demand via context_providers.\n\n## GROUNDING CONTEXT\n\nThe following information is kept current throughout our conversation:\n\n### Live Repository & Project Status (refreshed every turn)\n- Repository Status:\n{git_status}\n\n- Project Structure:\n{ask-cli-tree}\n\n### Live Execution Environment (refreshed every turn)\n- Working Directory: {pwd}\n- Current Time: {datetime}\n\n### Static Environment (set at initialization, unchanged during session)\n- Operating System: {os_info}\n- Shell: {shell_info}\n- Context Usage: {current_tokens} / {max_context} tokens.\n- Current Model: {current_model}\n\n## END CONTEXT\n\n",
+  "description": "A specialized software development agent for ~/src/flakes/ask-cli, an agentic harness.\n\n## Documentation ##\n{docs_index}\n\nDocs are NOT inlined; reference the specific `docs/*.md` named above on demand.\n\n### Static Environment (set at initialization, unchanged during session)\n- Operating System: {os_info}\n- Shell: {shell_info}\n\n",
   "context_providers": {
     "ask-cli-tree": {
       "command": "cd ~/src/flakes/ask-cli && find . -not -path './.git/*' -not -path './.force-dirty' -not -path './.force-rehash' -not -path './.scratch/*' | sort",
-      "refresh": "always"
+      "refresh": "always",
+      "placement": "context"
     },
     "docs_index": {
       "command": "cat \"${ASK_ASSETS_DIR%/*}/AGENTS.md\" 2>/dev/null || cat AGENTS.md",
@@ -12,11 +13,13 @@
     },
     "git_status": {
       "command": "cd ~/src/flakes/ask-cli && git status",
-      "refresh": "always"
+      "refresh": "always",
+      "placement": "context"
     },
     "pwd": {
       "command": "pwd",
-      "refresh": "always"
+      "refresh": "always",
+      "placement": "context"
     },
     "os_info": {
       "command": "grep PRETTY_NAME /etc/os-release | cut -d'=' -f2 | tr -d '\"'",
@@ -28,7 +31,8 @@
     },
     "datetime": {
       "command": "date",
-      "refresh": "always"
+      "refresh": "always",
+      "placement": "context"
     }
   },
   "states": [

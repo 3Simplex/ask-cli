@@ -221,16 +221,28 @@ class ProductionSeamGates(unittest.TestCase):
         agent = Agent(ctx, "ask")
         fresh_ctx = asyncio.run(agent._resolve_context())
 
-        # Test A: Router Driver (FreeToken)
+        # Test A: Router Driver (FreeToken defaults to stateless /responses)
         ctx.driver = FreeTokenDriver("freetoken", ctx.config, ctx=ctx)
         payload_ft = asyncio.run(agent.get_api_payload(
             messages=[{"id": "usr_1", "role": "user", "content": "hello"}],
             fresh_ctx=fresh_ctx,
             interactive=False
         ))
-        self.assertIn("messages", payload_ft)
+        self.assertIn("input", payload_ft)
+        self.assertFalse(payload_ft["store"])
         self.assertIn("temperature", payload_ft)
-        self.assertIn("max_tokens", payload_ft)
+        self.assertIn("max_output_tokens", payload_ft)
+        self.assertNotIn("messages", payload_ft)
+
+        # Test A2: FreeToken with explicit wire_api="chat_completions"
+        ctx.driver = FreeTokenDriver("freetoken", {**ctx.config, "wire_api": "chat_completions"}, ctx=ctx)
+        payload_ft_chat = asyncio.run(agent.get_api_payload(
+            messages=[{"id": "usr_1", "role": "user", "content": "hello"}],
+            fresh_ctx=fresh_ctx,
+            interactive=False
+        ))
+        self.assertIn("messages", payload_ft_chat)
+        self.assertIn("max_tokens", payload_ft_chat)
 
         # Test B: Strict OpenAI-Compatible Driver
         ctx.driver = OpenAiCompatibleDriver("openai-compatible", ctx.config, ctx=ctx)

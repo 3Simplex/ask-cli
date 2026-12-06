@@ -44,7 +44,7 @@ async def dispatch_evaluator(ctx, evaluator_name: str, input_data: dict, agent=N
             from assets.core.blocks import project_blocks_for_state
             from assets.core.media import content_to_text_summary
             active_state = getattr(agent, "state_name", None) or ""
-            live_msgs = [m for m in internal_msgs if not m.get("gc") and not m.get("tombstone")]
+            live_msgs = [m for m in internal_msgs if not m.get("gc") and not m.get("tombstone") and not m.get("synthetic_context") and m.get("role") != "context"]
             projected_msgs = []
             for m in live_msgs:
                 if "blocks" in m and isinstance(m["blocks"], list):
@@ -174,8 +174,9 @@ async def post_with_soft_timer(
     model_name: str,
     reasoning_intent: str,
     input_data: dict = None,
+    endpoint_path: str = "/chat/completions",
 ):
-    """POST /chat/completions with a non-blocking soft timer console + webhook alert."""
+    """POST to the active wire endpoint with a non-blocking soft timer console + webhook alert."""
     async def _soft_timer_watch():
         await asyncio.sleep(soft_timeout)
         msg_text = (
@@ -192,7 +193,7 @@ async def post_with_soft_timer(
 
     req_task = asyncio.create_task(asyncio.to_thread(
         requests.post,
-        f"{defaults.get(ctx.config, 'api_base')}/chat/completions",
+        f"{defaults.get(ctx.config, 'api_base').rstrip('/')}{endpoint_path}",
         headers={"Authorization": f"Bearer {defaults.get(ctx.config, 'api_key')}"},
         json=payload,
         timeout=hard_timeout,
@@ -211,6 +212,13 @@ async def post_with_soft_timer(
                 await timer_task
             except asyncio.CancelledError:
                 pass
+
+def parse_wire_response(data: dict, driver=None):
+    """Normalize either `/responses` or `/chat/completions` payload via driver or BaseApiDriver."""
+    if driver is not None and hasattr(driver, "parse_response"):
+        return driver.parse_response(data)
+    from assets.apis.base import BaseApiDriver
+    return BaseApiDriver.parse_wire_response(data)
 
 async def llm_eval_call(ctx, system_prompt: str, user_prompt: str, config: dict, input_data: dict = None) -> EvalResult:
     """Helper for plugins to standardly query the LLM and parse the mode."""
@@ -255,7 +263,12 @@ async def llm_eval_call(ctx, system_prompt: str, user_prompt: str, config: dict,
                 spec.max_tokens = explicit_max
 
             driver = getattr(ctx, "driver", None)
-            if driver and hasattr(driver, "format_completion_payload"):
+            wire_api = driver.get_wire_api() if (driver and hasattr(driver, "get_wire_api")) else "chat_completions"
+            endpoint_path = driver.endpoint_path() if (driver and hasattr(driver, "endpoint_path")) else "/chat/completions"
+            if driver and wire_api == "responses" and hasattr(driver, "format_responses_payload"):
+                payload = driver.format_responses_payload(messages, spec)
+                wire_model = driver.format_model_name(model_name) if hasattr(driver, "format_model_name") else model_name
+            elif driver and hasattr(driver, "format_completion_payload"):
                 payload = driver.format_completion_payload(messages, spec)
                 wire_model = driver.format_model_name(model_name) if hasattr(driver, "format_model_name") else model_name
             else:
@@ -285,12 +298,11 @@ async def llm_eval_call(ctx, system_prompt: str, user_prompt: str, config: dict,
                 model_name=model_name,
                 reasoning_intent=reasoning_intent,
                 input_data=eval_input,
+                endpoint_path=endpoint_path,
             )
 
             r.raise_for_status()
-            choice0 = r.json()["choices"][0]
-            msg = choice0["message"]
-            finish_reason = choice0.get("finish_reason")
+            msg, finish_reason, _ = parse_wire_response(r.json(), driver=driver)
 
             raw_content = msg.get("content") or ""
             raw_reasoning = msg.get("reasoning_content") or msg.get("reasoning") or ""

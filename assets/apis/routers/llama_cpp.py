@@ -14,6 +14,17 @@ from assets.apis.base import BaseApiDriver
 @ask_api(name="llama-cpp", description="Driver for Llama.cpp multi-model router daemon and llama-server")
 class LlamaCppDriver(BaseApiDriver):
 
+    def format_responses_payload(self, messages: list, spec, tools=None) -> Dict[str, Any]:
+        payload = super().format_responses_payload(messages, spec, tools=tools)
+        if spec.presence_penalty is not None:
+            payload["presence_penalty"] = spec.presence_penalty
+        if spec.supports_thinking:
+            if spec.template_kwargs:
+                payload["chat_template_kwargs"] = dict(spec.template_kwargs)
+            if spec.reasoning_effort and spec.reasoning_effort != "none":
+                payload["reasoning"] = {"effort": spec.reasoning_effort}
+        return payload
+
     def _get_pid_file(self) -> Path:
         pid_dir = Path.home() / ".local" / "share" / "ask" / "pids"
         pid_dir.mkdir(parents=True, exist_ok=True)

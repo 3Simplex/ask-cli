@@ -8,6 +8,11 @@ from assets.apis.base import BaseApiDriver
 @ask_api(name="gemini", description="Driver for Google Gemini API via OpenAI compatibility layer")
 class GeminiDriver(BaseApiDriver):
 
+    supports_synthetic_tool_context = False
+
+    def get_wire_api(self) -> str:
+        return "chat_completions"
+
     def _default_base(self) -> str:
         # Note: Do not include trailing slash so {api_base}/chat/completions builds correctly
         return self.config.get("api_base", "https://generativelanguage.googleapis.com/v1beta/openai").rstrip("/")

@@ -149,8 +149,12 @@ class AskContext:
                         m["reasoning_content"] = reasoning_text
                     else:
                         m.pop("reasoning_content", None)
+                if m.get("role") == "context":
+                    m = {**m, "role": "user"}
                 projected.append(m)
             active_messages = projected
+        else:
+            active_messages = [{**m, "role": "user"} if m.get("role") == "context" else m for m in active_messages]
         model = self.config.get("model", "")
         if hasattr(self, 'driver'):
             try:

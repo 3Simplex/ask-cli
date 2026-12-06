@@ -44,6 +44,26 @@ class CreateStateOverwrite(unittest.TestCase):
         self.assertEqual(required_before, required_after)
         self.assertNotIn("overwrite", [p.lower() for p in props_after])
 
+    def test_optional_create_state_fields_and_defaults(self):
+        schema_params = TOOL_REGISTRY["create_state"]["schema"]["function"]["parameters"]
+        self.assertEqual(
+            schema_params["required"],
+            ["name", "allowed_tools", "description", "system_prompt"],
+        )
+        self.assertNotIn("context_providers", schema_params["required"])
+        self.assertNotIn("reasoning", schema_params["required"])
+
+        agent = _FakeAgent()
+        res = asyncio.run(create_state_handler(None, agent, {
+            "name": "minimal",
+            "allowed_tools": ["set_state"],
+            "description": "minimal state",
+            "system_prompt": "Just act.",
+        }))
+        self.assertIn("SUCCESS", res)
+        self.assertEqual(agent.dynamic_states["minimal"]["context_providers"], {})
+        self.assertEqual(agent.dynamic_states["minimal"]["reasoning"], "none")
+
     def test_inplace_overwrite_expires_scratch_and_prunes_scoped_tool_blocks(self):
         agent = Agent.__new__(Agent)
         agent.name = "overwrite_test"

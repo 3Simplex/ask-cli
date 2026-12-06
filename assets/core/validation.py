@@ -92,6 +92,23 @@ def validate_context_providers(value: Any, source: str = "context_providers") ->
                 entry["cache_ttl"] = parsed_ttl
                 if isinstance(raw_ttl, str):
                     notes.append(f"coerced cache_ttl on '{k}' from str to {type(parsed_ttl).__name__}")
+        if "placement" in entry:
+            raw_place = entry["placement"]
+            if isinstance(raw_place, str) and raw_place.strip().lower() in ("system", "context"):
+                entry["placement"] = raw_place.strip().lower()
+            else:
+                entry.pop("placement")
+                notes.append(f"ignored invalid placement on '{k}' (expected 'system' or 'context')")
+        if "max_chars" in entry:
+            raw_mc = entry["max_chars"]
+            if isinstance(raw_mc, bool) or not isinstance(raw_mc, int) or raw_mc <= 0:
+                entry.pop("max_chars")
+                notes.append(f"ignored invalid max_chars on '{k}' (expected positive int)")
+        if "ttl" in entry:
+            entry.pop("ttl")
+            notes.append(
+                f"ignored unsupported 'ttl' on '{k}' (context_providers are harness-managed and do not use expiration ttl)"
+            )
         normalized[k] = entry
 
     note = f"Note: {source}: {'; '.join(notes)}." if notes else ""

@@ -175,13 +175,30 @@ class TtlOverridePriorityTests(unittest.TestCase):
             "allowed_tools": [PROBE_TOOL, "set_state"],
             "description": "dyn",
             "reasoning": "none",
-            "system_prompt": "Work",
-            "ttl_override": {"tool_result": 2, PROBE_TOOL: [4, 1]},
+            "system_prompt": "Work {snap}",
+            "context_providers": {
+                "snap": {"command": "echo hi", "refresh": "always", "placement": "context", "ttl": 60}
+            },
+            "ttl_override": {"tool_result": 2, PROBE_TOOL: [4, 1], "snap": 5, "context_snapshot": 5},
         }))
         self.assertIn("SUCCESS", res)
+        self.assertIn("ignored unsupported 'ttl'", res)
+        self.assertIn("context_providers and context_snapshots are harness-managed", res)
+        self.assertNotIn("ttl", dev_stub.dynamic_states["dyn_worker"]["context_providers"]["snap"])
+        self.assertNotIn("snap", dev_stub.dynamic_states["dyn_worker"]["ttl_override"])
+        self.assertNotIn("context_snapshot", dev_stub.dynamic_states["dyn_worker"]["ttl_override"])
         dev_stub.state_name = "dyn_worker"
         self.assertEqual(dev_stub.ttl_override(PROBE_TOOL), 4)
         self.assertEqual(dev_stub.ttl_override("other"), 2)
+        # Dynamic state's ttl_override applies only while in that dynamic state
+        dev_stub.state_name = "action"
+        self.assertIsNone(dev_stub.ttl_override(PROBE_TOOL))
+        self.assertIsNone(dev_stub.ttl_override("other"))
+        # Even if a legacy thread injects ttl on a context_provider, sync_context_snapshots drops it
+        dev_stub._context_placements = {"snap": "context"}
+        dev_stub._context_configs = {"snap": {"refresh": "always", "placement": "context", "ttl": 60}}
+        snap = dev_stub.sync_context_snapshots([], {"snap": "hi"})
+        self.assertIsNone(snap["blocks"][0]["ttl"])
 
         # Disabled profile hides ttl_override from create_state schema and ignores dynamic ttl_override
         locked_stub = _stub_agent(

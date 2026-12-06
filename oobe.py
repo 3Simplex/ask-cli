@@ -96,6 +96,8 @@ def setup() -> None:
                     "api_base": base,
                     "api_key": ""
                 }
+                if driver == "freetoken-router":
+                    providers[pname]["wire_api"] = "responses"
                 if not active_provider:
                     active_provider = pname
 
@@ -137,6 +139,7 @@ def setup() -> None:
 
         providers[pname] = {
             "driver": "freetoken-router",
+            "wire_api": "responses",
             "api_base": api_base,
             "control_base": control_base,
             "api_key": "",

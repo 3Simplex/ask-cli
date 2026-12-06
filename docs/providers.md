@@ -37,6 +37,7 @@ Per-provider subcommands:
 | `api_base` | all | Inference endpoint, e.g. `http://localhost:8000/v1` |
 | `api_key` | all | Encrypted at rest (Fernet, machine-derived key) |
 | `driver` | all | `llama-cpp` / `freetoken-router` / `openai-compatible` |
+| `wire_api` | all | `responses` or `chat_completions` (defaults to `chat_completions`) |
 | `server_path` | llama-cpp | `llama-server` binary |
 | `port` | llama-cpp | Default `9931` |
 | `models_dir` | llama-cpp, freetoken | Default `~/models` |
