@@ -45,6 +45,45 @@ for tools), or specific tool names. Values may be:
 `"dynamic_states": {"ttl_override": true|false}` controls whether dynamic states
 created via `create_state` may declare their own `ttl_override` map.
 
+## `reasoning_options` (Reasoning-Level Overlay)
+
+Reasoning levels are model-owned: the matched model profile (`assets/models/*.json`)
+decides which levels exist and how they map to the wire. An agent profile may refine
+that per key with `"reasoning_options"` — the model profile is the authority, the agent
+overlay adjusts it for this agent's tasks:
+
+```json
+{
+  "name": "my-agent",
+  "reasoning_options": {
+    "levels": ["none", "medium", "high"],
+    "default": "medium",
+    "descriptions": {
+      "high": "Reserve for multi-file refactors or subtle debugging."
+    }
+  }
+}
+```
+
+- `levels`: **subtractive filter** — only levels the current model also offers survive
+  (the agent cannot add capability). An entry the model does not offer is dropped with a
+  note; an empty intersection falls back to the model's full list with a note. This
+  matters because the same agent runs against situational models: keep `levels` to
+  levels every model you use in practice supports (all shipped models offer
+  `none`/`medium`/`high`; `low` is the one that varies).
+- `default`: the resolved default for states that omit `reasoning`, winning over the
+  model profile's `options.reasoning_default`. A value the current model does not
+  offer is substituted with the nearest offered level (never `none`).
+- `descriptions`: per-level "when to use" text overlaid on the model profile's
+  `options.reasoning_descriptions`; keys must be offered levels (invalid keys are
+  ignored with a note). Presented to the agent through the `create_state` tool schema.
+
+Resolution happens every turn against the currently matched model, so one agent profile
+stays valid across backends and thread resume; invalid or unsupported declarations
+degrade with a note rather than failing the run (see `docs/states.md` for the full
+chain). Evaluator `reasoning_intent` values are code-declared and deliberately bypass
+this overlay.
+
 ## Custom Agent Overrides (`~/.local/share/ask`)
 
 To customize or add an agent without editing the repository, place files in

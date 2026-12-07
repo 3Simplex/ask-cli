@@ -9,6 +9,7 @@ import fnmatch
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from .validation import CANONICAL_REASONING_LEVELS, canonical_reasoning_levels, nearest_reasoning_level
 
 
 @dataclass
@@ -730,3 +731,156 @@ class ModelResolver:
             tool_call_format=tool_call_format,
             multimodal=multimodal,
         )
+
+    # --- Reasoning metadata resolution (levels / default / descriptions) ---
+    #
+    # The matched model profile is the capability authority: options.reasoning lists
+    # the levels it accepts, options.reasoning_default declares the default intent,
+    # and options.reasoning_descriptions explains when to use each level. An agent
+    # profile's reasoning_options overlays per key (levels = subtractive filter,
+    # default = override, descriptions = per-level overlay). Declared-but-unsupported
+    # values are substituted with the nearest offered level (never 'none'), so a
+    # missing option never silently disables reasoning. All resolution happens at
+    # turn time against the currently matched model, keeping one agent valid across
+    # backends and thread resume.
+
+    @classmethod
+    def resolve_reasoning_metadata(
+        cls,
+        model_name: str,
+        reasoning_options: Optional[Dict[str, Any]] = None,
+        model_meta: Optional[Dict[str, Any]] = None,
+        custom_models_dir: Optional[Path] = None,
+    ) -> Dict[str, Any]:
+        """Resolve effective reasoning metadata for the matched model + agent overlay.
+
+        Returns {"levels": [...], "default": str, "descriptions": {level: text}, "notes": [...]}.
+        Notes explain every dropped/substituted declaration; nothing raises.
+        """
+        profile = cls.get_profile(model_name, custom_models_dir=custom_models_dir)
+        opts = reasoning_options if isinstance(reasoning_options, dict) else {}
+        notes: List[str] = []
+
+        raw_model_levels = (model_meta or {}).get("reasoning_effort_levels") or profile.get("options", {}).get("reasoning")
+        if not isinstance(raw_model_levels, (list, tuple)):
+            raw_model_levels = ["none", "low", "medium", "high"]
+        model_levels = canonical_reasoning_levels(raw_model_levels) or ["none"]
+
+        # levels: agent overlay is subtractive — the model decides capability, the
+        # agent profile can only narrow what it exposes (empty intersection falls back).
+        levels = model_levels
+        raw_agent_levels = opts.get("levels")
+        if raw_agent_levels is not None:
+            agent_levels = canonical_reasoning_levels(raw_agent_levels)
+            if not agent_levels:
+                notes.append("ignored invalid reasoning_options.levels (expected list of level names); using model levels")
+            else:
+                filtered = [l for l in model_levels if l in set(agent_levels)]
+                if not filtered:
+                    notes.append(f"reasoning_options.levels {agent_levels} do not match model levels {model_levels}; using model levels")
+                else:
+                    unmatched = [l for l in agent_levels if l not in model_levels]
+                    if unmatched:
+                        notes.append(f"reasoning_options.levels entries not offered by the current model were dropped: {unmatched}")
+                    levels = filtered
+
+        # default: agent override wins; declared-but-unoffered substitutes to the
+        # nearest offered level (never 'none'). Model default is only consulted when
+        # the agent declares none; an invalid model default degrades to the heuristic.
+        def _heuristic(model_levels_in: List[str]) -> str:
+            return "none" if "none" in model_levels_in else model_levels_in[0]
+
+        default: Optional[str] = None
+        agent_default = opts.get("default")
+        if isinstance(agent_default, str) and agent_default in levels:
+            default = agent_default
+        elif isinstance(agent_default, str) and agent_default.strip():
+            sub = nearest_reasoning_level(agent_default, levels)
+            if sub:
+                notes.append(f"reasoning_options.default '{agent_default}' is not offered by the current model; substituted '{sub}'")
+                default = sub
+            else:
+                notes.append(f"reasoning_options.default '{agent_default}' is not offered and cannot be substituted; using fallback default")
+        if default is None:
+            model_default = profile.get("options", {}).get("reasoning_default")
+            if isinstance(model_default, str) and model_default in levels:
+                default = model_default
+            else:
+                if model_default is not None:
+                    notes.append(f"model profile 'reasoning_default' value {model_default!r} is not an offered level; ignored")
+                default = _heuristic(levels)
+
+        # descriptions: model map validated against the model's levels, agent map
+        # overlaid per level and restricted to the effective levels.
+        descriptions: Dict[str, str] = {}
+        model_desc = profile.get("options", {}).get("reasoning_descriptions")
+        if isinstance(model_desc, dict):
+            for k, v in model_desc.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip() and k in model_levels:
+                    descriptions[k] = v
+                else:
+                    notes.append(f"ignored invalid model profile 'reasoning_descriptions' entry for level {k!r}")
+        agent_desc = opts.get("descriptions")
+        if isinstance(agent_desc, dict):
+            for k, v in agent_desc.items():
+                if isinstance(k, str) and isinstance(v, str) and v.strip() and k in levels:
+                    descriptions[k] = v
+                else:
+                    notes.append(f"ignored invalid reasoning_options.descriptions entry for level {k!r}")
+        final_desc: Dict[str, str] = {}
+        for k, v in descriptions.items():
+            if k in levels:
+                final_desc[k] = v
+            else:
+                notes.append(f"reasoning description for level {k!r} ignored (level not offered)")
+        descriptions = {l: final_desc[l] for l in levels if l in final_desc}
+
+        return {"levels": levels, "default": default, "descriptions": descriptions, "notes": notes}
+
+    @classmethod
+    def resolve_state_reasoning(
+        cls,
+        model_name: str,
+        state_reasoning: Any = None,
+        reasoning_options: Optional[Dict[str, Any]] = None,
+        model_meta: Optional[Dict[str, Any]] = None,
+        custom_models_dir: Optional[Path] = None,
+        state_name: Optional[str] = None,
+    ) -> Tuple[str, List[str]]:
+        """Resolve a state's declared reasoning intent against the effective levels.
+
+        Omitted intents fall back to the resolved default. A declared level the
+        current model does not offer is substituted with the nearest offered level
+        (never 'none'), so reasoning is never silently disabled. Returns (level, notes).
+        """
+        meta = cls.resolve_reasoning_metadata(
+            model_name,
+            reasoning_options=reasoning_options,
+            model_meta=model_meta,
+            custom_models_dir=custom_models_dir,
+        )
+        notes = list(meta["notes"])
+        levels = meta["levels"]
+        default = meta["default"]
+        label = f"state '{state_name}'" if state_name else "state"
+
+        if state_reasoning is None or (isinstance(state_reasoning, str) and not state_reasoning.strip()):
+            return default, notes
+        # Known vocabulary: canonical levels (offered or not) plus any custom levels
+        # the model declares. A canonical level the current model does not offer is a
+        # SUBSTITUTION case (nearest offered level, never 'none'); something outside
+        # the vocabulary entirely falls back to the default.
+        known = set(CANONICAL_REASONING_LEVELS) | set(levels)
+        if not isinstance(state_reasoning, str) or state_reasoning.strip() not in known:
+            notes.append(f"{label} reasoning {state_reasoning!r} is not an offered level; using default '{default}'")
+            return default, notes
+
+        requested = state_reasoning.strip()
+        if requested in levels:
+            return requested, notes
+        sub = nearest_reasoning_level(requested, levels)
+        if sub is None:
+            notes.append(f"{label} reasoning '{requested}' is not offered and cannot be substituted; using default '{default}'")
+            return default, notes
+        notes.append(f"{label} reasoning '{requested}' is not offered by model '{model_name}'; substituted '{sub}'")
+        return sub, notes

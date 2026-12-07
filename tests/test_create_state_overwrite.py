@@ -62,7 +62,10 @@ class CreateStateOverwrite(unittest.TestCase):
         }))
         self.assertIn("SUCCESS", res)
         self.assertEqual(agent.dynamic_states["minimal"]["context_providers"], {})
-        self.assertEqual(agent.dynamic_states["minimal"]["reasoning"], "none")
+        # An omitted reasoning is intentionally NOT baked in: the turn loop resolves
+        # the default at turn time against the currently matched model (resume-safe).
+        self.assertNotIn("reasoning", agent.dynamic_states["minimal"])
+        self.assertIn("Reasoning: (default)", res)
 
     def test_inplace_overwrite_expires_scratch_and_prunes_scoped_tool_blocks(self):
         agent = Agent.__new__(Agent)

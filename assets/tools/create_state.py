@@ -74,15 +74,20 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
     )
 
     raw_reasoning = args.get("reasoning")
-    reasoning_val = raw_reasoning.strip() if isinstance(raw_reasoning, str) and raw_reasoning.strip() else "none"
+    reasoning_val = raw_reasoning.strip() if isinstance(raw_reasoning, str) and raw_reasoning.strip() else None
     # Build the state config without model-specific floats or token budgets
     state_config = {
         "allowed_tools": list(raw_allowed_tools),
         "system_prompt": args.get("system_prompt", ""),
         "context_providers": providers,
-        "reasoning": reasoning_val,
         "description": args.get("description", ""),
     }
+    # An omitted reasoning is NOT baked in: the agent turn loop resolves it at turn
+    # time against the currently matched model (agent default -> model default ->
+    # heuristic, with substitution for unsupported levels). Baking a concrete value
+    # here would go stale when a thread resumes under a different model.
+    if reasoning_val is not None:
+        state_config["reasoning"] = reasoning_val
 
     ttl_note = ""
     raw_ttl_override = args.get("ttl_override")
@@ -140,13 +145,14 @@ async def create_state_handler(ctx, agent, args, internal_msgs=None):
     journal = getattr(ctx, "journal", None)
     if journal:
         journal.record("DYNAMIC_STATE_CREATED", {
-            "name": name, "allowed_tools": state_config["allowed_tools"], "reasoning": state_config["reasoning"], "turn": getattr(agent, "_turn_count", 0)
+            "name": name, "allowed_tools": state_config["allowed_tools"], "reasoning": state_config.get("reasoning"), "turn": getattr(agent, "_turn_count", 0)
         })
 
+    reasoning_echo = state_config["reasoning"] if "reasoning" in state_config else "(default)"
     return (
         f"SUCCESS: Created dynamic state '{name}'.\n"
         f"  Tools: {state_config['allowed_tools']}\n"
-        f"  Reasoning: {state_config['reasoning']}\n"
+        f"  Reasoning: {reasoning_echo}\n"
         f"  Description: {state_config['description']}"
         + (f"\n  {providers_note}" if providers_note else "")
         + (f"\n  {ttl_note}" if ttl_note else "")
