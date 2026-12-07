@@ -637,26 +637,23 @@ class Agent:
         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
         custom_models_dir = getattr(self.ctx, "custom_models_dir", None) if self.ctx else None
         model_meta = self._resolve_model_meta()
-        if self.state_name in self.states or self.state_name in self.dynamic_states:
-            reasoning_intent, r_notes = ModelResolver.resolve_state_reasoning(
-                model_name=model_name,
-                state_reasoning=templated_state.get("reasoning"),
-                reasoning_options=self.profile.get("reasoning_options"),
-                model_meta=model_meta,
-                custom_models_dir=custom_models_dir,
-                state_name=self.state_name,
-            )
-            for note in r_notes:
-                journal = getattr(getattr(self, "ctx", None), "journal", None)
-                if journal:
-                    journal.record("REASONING_LEVEL_ADJUSTED", {"state": self.state_name, "note": note, "turn": getattr(self, "_turn_count", 0)})
-                try:
-                    from rich.console import Console
-                    Console().print(f"[yellow]reasoning:[/yellow] {note}")
-                except Exception:
-                    pass
-        else:
-            reasoning_intent = templated_state.get("reasoning", "none")
+        reasoning_intent, r_notes = ModelResolver.resolve_state_reasoning(
+            model_name=model_name,
+            state_reasoning=templated_state.get("reasoning"),
+            reasoning_options=self.profile.get("reasoning_options"),
+            model_meta=model_meta,
+            custom_models_dir=custom_models_dir,
+            state_name=self.state_name,
+        )
+        for note in r_notes:
+            journal = getattr(getattr(self, "ctx", None), "journal", None)
+            if journal:
+                journal.record("REASONING_LEVEL_ADJUSTED", {"state": self.state_name, "note": note, "turn": getattr(self, "_turn_count", 0)})
+            try:
+                from rich.console import Console
+                Console().print(f"[yellow]reasoning:[/yellow] {note}")
+            except Exception:
+                pass
         spec = ModelResolver.resolve(
             model_target=model_name,
             reasoning_intent=reasoning_intent,
@@ -753,8 +750,25 @@ class Agent:
                 tool_glossary = []
                 for t_name in self.profile.get("tools", []):
                     if t_name in TOOL_REGISTRY:
-                        t_desc = TOOL_REGISTRY[t_name]["schema"]["function"]["description"]
+                        fn_schema = TOOL_REGISTRY[t_name]["schema"]["function"]
+                        t_desc = fn_schema.get("description", "")
                         tool_glossary.append(f"  - {t_name}: {t_desc}")
+                        if t_name not in tools_whitelist:
+                            params = fn_schema.get("parameters") or {}
+                            props = params.get("properties") or {}
+                            req_set = set(params.get("required") or [])
+                            for p_name, p_cfg in props.items():
+                                p_type = p_cfg.get("type", "any")
+                                if p_type == "array" and isinstance(p_cfg.get("items"), dict) and p_cfg["items"].get("type"):
+                                    p_type = f"array[{p_cfg['items']['type']}]"
+                                if "enum" in p_cfg:
+                                    p_type = f"{p_type}: {', '.join(map(str, p_cfg['enum']))}"
+                                req_flag = "required" if p_name in req_set else "optional"
+                                p_desc = p_cfg.get("description", "").strip()
+                                p_line = f"      * {p_name} ({p_type}, {req_flag})"
+                                if p_desc:
+                                    p_line += f": {p_desc.replace(chr(10), chr(10) + '        ')}"
+                                tool_glossary.append(p_line)
                 tool_glossary_str = "\n".join(tool_glossary)
 
                 instructions = (f"\n\n### STATE ARCHITECTURE & CAPABILITIES ###\n"
@@ -782,7 +796,13 @@ class Agent:
                     # DYNAMIC OVERRIDE: Inject this agent's specific states into the set_state tool
                     if name == "set_state":
                         available_states = list(self.states.keys()) + list(self.dynamic_states.keys())
-                        schema["function"]["description"] = f"Change compute state. Available states: {', '.join(available_states)}"
+                        base_desc = schema["function"].get("description", "").strip()
+                        avail_note = f"Available states in this session: {', '.join(available_states)}."
+                        schema["function"]["description"] = (
+                            f"{base_desc} {avail_note}".strip()
+                            if base_desc
+                            else f"Change compute state. {avail_note}"
+                        )
                         schema["function"]["parameters"]["properties"]["state"]["enum"] = available_states
 
                     # DYNAMIC OVERRIDE: Defang hypnotic trap by injecting total agent profile tools & model reasoning options
@@ -790,9 +810,15 @@ class Agent:
                         agent_tools = list(self.profile.get("tools", []))
                         props = schema["function"]["parameters"]["properties"]
                         props["allowed_tools"]["items"]["enum"] = agent_tools
+                        base_tools_desc = props["allowed_tools"].get("description", "").strip()
+                        toolkit_note = f"Available profile toolkit: {', '.join(agent_tools)}."
                         props["allowed_tools"]["description"] = (
-                            f"Must be a subset of your agent's total profile toolkit: {', '.join(agent_tools)}. "
-                            "Include 'set_state' to allow transitions out of this state."
+                            f"{base_tools_desc} {toolkit_note}".strip()
+                            if base_tools_desc
+                            else (
+                                f"Must be a subset of your agent's total profile toolkit: {', '.join(agent_tools)}. "
+                                "Include 'set_state' to allow transitions out of this state."
+                            )
                         )
                         model_name = (self.ctx.config.get("model") if self.ctx else "") or ""
                         r_meta = ModelResolver.resolve_reasoning_metadata(
@@ -808,12 +834,35 @@ class Agent:
                             f"'{lvl}': {r_meta['descriptions'][lvl]}"
                             for lvl in reasoning_opts if lvl in r_meta["descriptions"]
                         )
-                        props["reasoning"]["description"] = (
-                            f"Optional cognitive reasoning effort for this state (defaults to '{default_r}' if omitted; "
-                            f"allowed: {', '.join(reasoning_opts)}). 'none' disables thinking and uses the model's "
-                            "non-thinking sampling defaults; higher levels increase reasoning effort automatically."
-                            + (f" When to use each level: {level_desc}." if level_desc else "")
-                        )
+                        base_r_desc = props["reasoning"].get("description", "").strip()
+                        runtime_r_clause = f"(defaults to '{default_r}' if omitted; allowed: {', '.join(reasoning_opts)})"
+                        if base_r_desc:
+                            if re.search(r"\(defaults to '[^']*' if omitted\)", base_r_desc):
+                                r_desc = re.sub(
+                                    r"\(defaults to '[^']*' if omitted\)",
+                                    runtime_r_clause,
+                                    base_r_desc,
+                                    count=1,
+                                )
+                            else:
+                                r_desc = f"{base_r_desc} Defaults to '{default_r}' if omitted; allowed: {', '.join(reasoning_opts)}."
+                            if "none" not in reasoning_opts:
+                                r_desc = re.sub(r"'none' disables thinking[^;]*;\s*", "", r_desc)
+                        else:
+                            if "none" in reasoning_opts:
+                                r_desc = (
+                                    f"Optional cognitive reasoning effort for this state {runtime_r_clause}. "
+                                    "'none' disables thinking and uses the model's non-thinking sampling defaults; "
+                                    "higher levels increase reasoning effort automatically."
+                                )
+                            else:
+                                r_desc = (
+                                    f"Optional cognitive reasoning effort for this state {runtime_r_clause}. "
+                                    "Higher levels increase reasoning effort automatically."
+                                )
+                        if level_desc:
+                            r_desc = f"{r_desc} When to use each level: {level_desc}."
+                        props["reasoning"]["description"] = r_desc
                         if self.dynamic_ttl_override_enabled():
                             props["ttl_override"] = {
                                 "type": "object",
