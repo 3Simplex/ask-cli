@@ -101,5 +101,6 @@ onto the global value.
 | custom_agents_dir | ~/.local/share/ask/agents |
 | custom_models_dir | ~/.local/share/ask/models |
 | custom_routines_dir | ~/.local/share/ask/routines |
+| custom_skills_dir | ~/.local/share/ask/skills |
 | threads_dir | ~/.local/share/ask/threads |
 <!-- END GENERATED -->
