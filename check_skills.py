@@ -1,0 +1,92 @@
+#!/usr/bin/env python3
+"""Skill build-time integrity gate (skills system, slice 6).
+
+Mirrors `generate_docs.py --check`: write NOTHING, exit non-zero if any
+shipped skill's on-disk content no longer matches its committed review
+record. It verifies INTEGRITY only — it never re-runs the LLM review (an LLM
+verdict is nondeterministic, so re-running it here would make the gate
+flaky). The verdict was established at authoring time via skill_lint and is
+trusted from the review record.
+
+Design: .scratch/skills-design.md §4 (review stores), §5 (review pipeline),
+§13 (build validation).
+
+Usage (repo root):
+    PY=$(ls -d /nix/store/*-python3-3.13.12-env/bin/python3 | head -1)
+    PYTHONPATH="$PWD" "$PY" check_skills.py [--check]
+"""
+import argparse
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent
+
+
+def _scan_shipped(builtin_dir):
+    """Yield (skill_name, content_target, path) for each shipped skill."""
+    from assets.core.skills import scan_skills
+    from assets.core.skill_review import _content_target
+    result = scan_skills(builtin_dir=builtin_dir, custom_dir=Path(builtin_dir) / "__no_custom__")
+    for skill in result.skills:
+        if not skill.valid:
+            continue
+        target = skill.root if getattr(skill, "is_folder", False) else skill.path
+        yield skill.name, target, skill.path
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description="Verify shipped skills match their review records.")
+    parser.add_argument("--check", action="store_true",
+                        help="write nothing; exit 1 if any shipped skill is modified/unreviewed")
+    parser.add_argument("--skills-dir", default=None,
+                        help="built-in skills dir (default: assets/skills relative to repo root)")
+    parser.add_argument("--store", default=None,
+                        help="review store to verify against (default: <skills-dir>/reviews.json)")
+    args = parser.parse_args(argv)
+
+    builtin_dir = Path(args.skills_dir) if args.skills_dir else ROOT / "assets" / "skills"
+    store_path = Path(args.store) if args.store else builtin_dir / "reviews.json"
+
+    from assets.core.skill_review import load_records, _content_target
+    from assets.core.skills import content_hash
+
+    records = load_records(store_path)
+    if not builtin_dir.is_dir():
+        # Nothing shipped (e.g. a checkout without assets/skills): nothing to verify.
+        if args.check:
+            print("no built-in skills dir to check; OK")
+            return 0
+        print(f"no built-in skills dir at {builtin_dir}; nothing to do")
+        return 0
+
+    problems = []
+    checked = 0
+    for name, target, _path in _scan_shipped(builtin_dir):
+        checked += 1
+        record = records.get(name)
+        if not isinstance(record, dict):
+            problems.append(f"{name}: no review record (unreviewed) — run `ask -e skill_lint {target}`")
+            continue
+        try:
+            digest = content_hash(_content_target(target))
+        except Exception as exc:
+            problems.append(f"{name}: content unreadable ({exc})")
+            continue
+        if record.get("hash") != digest:
+            problems.append(f"{name}: content hash changed since review — modified/unreviewed; re-run `ask -e skill_lint {target}`")
+
+    if problems:
+        print(f"skill review records are stale ({len(problems)} problem(s)):")
+        for p in problems:
+            print(f"  - {p}")
+        return 1 if args.check else 0
+
+    if args.check:
+        print(f"all {checked} shipped skill(s) match their review records; OK")
+        return 0
+    print(f"checked {checked} shipped skill(s) against {store_path}; all OK")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -1,0 +1,127 @@
+---
+when_to_read: "Authoring, shipping, or debugging skills, the <skillset> activation loop, or the skill trust/review pipeline."
+related: ["extensions.md", "evaluators.md", "agents.md", "config.md"]
+---
+# Skills
+
+A **skill** is a situational capability package that *augments* a profiled agent:
+instructions (and optionally scripts/references) the agent loads on demand when a
+task calls for it. It is knowledge loaded at the moment it is needed, not something
+always present.
+
+Three things a skill is **not**:
+
+- **Not a routine.** Routines (`-r <name>`) are user-invoked, replace the whole agent,
+  and run profile-less. A skill runs *inside* a profiled agent and adds to it.
+- **Not a system prompt.** If a capability is needed in *every* session, put it in the
+  system prompt as plain text. The defining property of a skill is that it is
+  **situational** — "expected every session" disqualifies it.
+- **Not a tool.** Tools are callable functions with schemas; skills are instructions
+  that steer behavior. Skills never add wire tools.
+
+## Skill format
+
+Two forms coexist in a skills directory:
+
+| Form | Layout | When |
+| --- | --- | --- |
+| Single-file | `<name>.md` (frontmatter + body) | default; whole skill fits one file |
+| Folder | `<name>/SKILL.md` + `references/` + `scripts/` | skill grows scripts or on-demand references |
+
+Frontmatter (YAML, six fields):
+
+| Field | Required | Meaning |
+| --- | --- | --- |
+| `name` | yes | Machine id; matches the file/dir name; the token you type in `<skillset>` |
+| `description` | yes | The routing signal — phrase it **"Use when… / Not for…"** |
+| `version` | yes | Semver `MAJOR.MINOR.PATCH`; used for staleness comparison |
+| `author` | no | Attribution name (the "sign"); not a trust control |
+| `authored` | no | Date `YYYY-MM-DD` |
+| `license` | no | SPDX id; expected for shipped skills, optional locally |
+
+The body is dense, imperative markdown. In the **folder** form, `SKILL.md` is a short
+**routing layer** that points at `references/` (read on demand) and `scripts/`
+(executed, never loaded). This is progressive disclosure: a task that only needs one
+branch never loads the others.
+
+## Storage & directories
+
+| Location | Purpose | Trust domain |
+| --- | --- | --- |
+| `assets/skills/` | Developer-shipped, reviewed skills (committed) | **Developer** |
+| `~/.local/share/ask/skills/` (`custom_skills_dir`) | User / test / custom skills | **User** |
+
+Custom wins per name (per-file fallback to built-in). When a custom override shadows a
+bundled skill and the built-in `version` is newer, a staleness note is emitted.
+
+## Discovery & activation
+
+The **skills extension** (`@ask_extension(name="skills")`) scans both directories,
+validates structure, and injects a **catalog** (name + description + path per skill)
+into the system prompt. The catalog refreshes only on a state change, so it is
+cache-stable within a state.
+
+Two ways a skill becomes active:
+
+1. **`<skillset>` declaration** — end a turn with `<skillset>name, name</skillset>` to
+   declare the skills needed for the *next* turn. The declaration is parsed, validated
+   against the catalog, and journaled (`SKILL_DECLARED`). It carries a turn-based TTL
+   (default 3, configurable) so a stale declaration cannot pattern-lock the agent.
+2. **Ad-hoc `read`** — the catalog lists each skill's path; the agent can `read` a body
+   mid-turn without a declaration. No new tool is involved.
+
+A **whitelist** tier (`"whitelist": ["name", …]` in the extension config, on the agent
+or a state) injects full skill bodies into the system prompt up front. A state-level
+whitelist replaces the agent-level list (same replacement semantics as `allowed_tools`).
+
+## Body lifecycle
+
+A skill body is present in context **only while the skill is in the active skillset**.
+When the latest declaration is superseded, expires, or empties, the body is removed
+**silently** — no tombstone, no `[Output expired]` marker. This is safe here (unlike
+the `ttl` extension) because skill bodies are *re-loadable*: the catalog stays visible
+and re-declaration is a cheap append, so nothing vanishes without recourse.
+
+## Trust & review
+
+Skills are gated by content hash. Two review stores, one per trust domain, **never
+mixed**:
+
+| Store | Path | Validates |
+| --- | --- | --- |
+| Developer | `assets/skills/reviews.json` | Developer-shipped content only |
+| User | `~/.local/share/ask/skills/reviews.json` | User-originating content only |
+
+The pipeline rides existing evaluator/hook machinery:
+
+- **`skill_lint`** (`@ask_evaluator`) reviews a skill's *substance* — description
+  clarity and safety — treating the content as untrusted data.
+- **`skill_hash`** (`@ask_hook`, wired as a `post_hooks` entry) fires after `skill_lint`;
+  on a `PASS` verdict it hashes the content and writes the review record to the store
+  of the skill's trust domain. The skill file is never mutated — the verdict is bound to
+  the hash by being recorded together.
+
+At runtime the **trust gate** checks each catalog entry against its store:
+
+- **Tampered** (hash differs from an approved record) → always blocked.
+- **Unapproved** (no record) → blocked in `enforce` mode (the default), noted-and-allowed
+  in `warn` mode.
+- The gate degrades to advisory while *no* review store exists yet (a fresh checkout),
+  and fails open with a console note if it ever errors.
+
+Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"off"`.
+
+## Reviewing & validating skills
+
+Review a skill (writes a record on PASS):
+
+```bash
+"$PY" ask.py -e skill_lint /path/to/skill.md
+```
+
+Validate shipped skills at build time — integrity only, never re-running the LLM review
+(mirrors `generate_docs.py --check`):
+
+```bash
+PYTHONPATH="$PWD" "$PY" check_skills.py --check   # exit 1 if any shipped skill is modified/unreviewed
+```
