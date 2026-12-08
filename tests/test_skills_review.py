@@ -244,6 +244,76 @@ class ShadowRoutingTests(unittest.TestCase):
         self.assertEqual(candidates[0], Path(os.environ["ASK_ASSETS_DIR"]).resolve() / "skills")
 
 
+class StructuralRoutingTests(unittest.TestCase):
+    """Trust-domain routing follows the CONTENT's layout, not the runtime
+    environment. A skill under an `<...>/assets/skills` tree belongs to that
+    tree's developer store REGARDLESS of ASK_ASSETS_DIR or where the running
+    module was built. This is what makes the intended invocation —
+    `ask -e skill_lint assets/skills/<name>/SKILL.md` through the installed
+    binary (whose own module + ASK_ASSETS_DIR point at the nix store) — land
+    the record in the repo's developer store, with no env-var management.
+    resolve_store is pure path arithmetic (it never writes)."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._orig_env = os.environ.get("ASK_ASSETS_DIR")
+        self.addCleanup(self._tmp.cleanup)
+
+    def tearDown(self):
+        if self._orig_env is None:
+            os.environ.pop("ASK_ASSETS_DIR", None)
+        else:
+            os.environ["ASK_ASSETS_DIR"] = self._orig_env
+
+    def _repo_skill(self, rel="assets/skills/nixos-generation/SKILL.md"):
+        skill = self.root / rel
+        skill.parent.mkdir(parents=True, exist_ok=True)
+        skill.write_text(skill_file("nixos-generation"))
+        return skill
+
+    def test_repo_skill_routes_to_repo_store_under_installed_env(self):
+        # Simulate the installed binary: ASK_ASSETS_DIR points at a nix-store
+        # copy that has nothing to do with this checkout.
+        fake_store = self.root / "nix-store" / "ask-cli-3.0" / "share" / "ask" / "assets"
+        (fake_store / "skills").mkdir(parents=True)
+        os.environ["ASK_ASSETS_DIR"] = str(fake_store)
+        skill = self._repo_skill()
+        store = resolve_store(skill)
+        # Must land in the REPO's developer store — not the store copy, not user.
+        self.assertEqual(store, ((self.root / "assets" / "skills") / "reviews.json").resolve())
+
+    def test_store_copy_skill_routes_to_store_copy(self):
+        # A skill genuinely under the ASK_ASSETS_DIR tree still routes there.
+        fake_store = self.root / "store" / "share" / "ask" / "assets"
+        (fake_store / "skills").mkdir(parents=True)
+        os.environ["ASK_ASSETS_DIR"] = str(fake_store)
+        skill = fake_store / "skills" / "shipped.md"
+        skill.write_text(skill_file("shipped"))
+        self.assertEqual(store_for := resolve_store(skill), (fake_store / "skills" / "reviews.json").resolve())
+
+    def test_routing_identical_with_and_without_ask_assets_dir(self):
+        # The decisive property: the SAME skill path routes identically whether
+        # or not ASK_ASSETS_DIR is set (env-independence).
+        skill = self._repo_skill()
+        os.environ.pop("ASK_ASSETS_DIR", None)
+        without = resolve_store(skill)
+        os.environ["ASK_ASSETS_DIR"] = str(self.root / "elsewhere")
+        with_env = resolve_store(skill)
+        self.assertEqual(without, with_env)
+        self.assertEqual(without, ((self.root / "assets" / "skills") / "reviews.json").resolve())
+
+    def test_custom_skill_still_routes_to_user_store(self):
+        # Structural detection must not hijack genuinely user-originating
+        # content (a custom dir is not under an assets/skills tree).
+        custom = self.root / "custom"
+        custom.mkdir()
+        stray = custom / "mine.md"
+        stray.write_text(skill_file("mine"))
+        os.environ["ASK_ASSETS_DIR"] = str(self.root / "store-assets")
+        self.assertEqual(resolve_store(stray, custom_dir=custom), (custom / "reviews.json").resolve())
+
+
 class RecordShapeTests(ReviewFixture):
     def test_record_fields_match_design_4_1(self):
         path = self.write(self.custom, "gamma", version="2.1.0")

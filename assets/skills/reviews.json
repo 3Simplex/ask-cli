@@ -2,8 +2,8 @@
   "nixos-generation": {
     "author": "Clayton W.",
     "evaluator_version": "skill_lint@1.0.0",
-    "hash": "sha256:beed7097d0939546e0e669c7e19cca257eb845e0d98a7219cd1f8230f96aca71",
-    "reviewed_at": "2026-12-08T13:33:49.756865+00:00",
+    "hash": "sha256:59d711bff9c9382ddf798181f1571c61c40562608fd3d0a10ddfde9aa2536c6b",
+    "reviewed_at": "2026-12-08T18:50:42.447053+00:00",
     "verdict": "PASS",
     "version": "1.0.0"
   },

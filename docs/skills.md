@@ -111,6 +111,19 @@ At runtime the **trust gate** checks each catalog entry against its store:
 
 Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"off"`.
 
+Two protections keep the hash meaningful:
+
+- **Shebang normalization.** Script shebangs are normalized before hashing: the
+  interpreter path (including any nix store prefix a build may rewrite it to) is
+  replaced with a canonical placeholder, keeping the interpreter identity. A nix
+  build rewrite therefore does not change the hash, while interpreter swaps
+  (`bash` → `sh`) and body changes still do.
+- **Self-containment.** Shipped (developer-domain) skills must not contain symlinks
+  that escape the skill folder; such a skill is hard-rejected by the gate (blocked
+  from the catalog with a note) even when its content hash matches an approved
+  record. Custom/user-domain skills keep full symlink flexibility and follow the
+  normal trust rules.
+
 ## Reviewing & validating skills
 
 Review a skill (writes a record on PASS):

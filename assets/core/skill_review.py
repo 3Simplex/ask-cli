@@ -50,6 +50,86 @@ def _content_target(path):
     return p
 
 
+def _symlink_escapes(root, target_path) -> bool:
+    """True if a symlink under the skill's content unit resolves OUTSIDE it.
+
+    Developer-shipped skills must be self-contained (design §11): a symlink
+    pointing outside the skill folder binds the approval to content that lives
+    outside the approved unit — that is rejected by the trust gate. For folder
+    skills, every entry under the root is checked (references/, scripts/, and
+    nested paths included — the same enumeration content_hash uses). A symlink
+    resolving to another file WITHIN the folder is fine: content_hash follows
+    it and hashes the target's bytes, so the approval still covers the real
+    content. A broken symlink resolves outside the root and is rejected.
+
+    Custom/user-domain skills are not checked here — they keep full symlink
+    flexibility (a user may legitimately point references at their own files).
+    """
+    root = Path(root).resolve()
+
+    def _escapes(p: Path) -> bool:
+        try:
+            return not p.resolve().is_relative_to(root)
+        except OSError:
+            return True  # unresolvable link: cannot stay contained
+
+    if target_path.is_file() and not target_path.is_dir():
+        if target_path.is_symlink():
+            return _escapes(target_path)
+        return False
+    for child in target_path.rglob("*"):
+        if child.is_symlink() and _escapes(child):
+            return True
+    return False
+
+
+def _structural_developer_base(path: Path) -> Optional[Path]:
+    """Innermost `<...>/assets/skills` ancestor of a path, or None.
+
+    The developer domain is a LAYOUT convention: anything under an
+    `assets/skills` tree is developer-shipped content, so its review record
+    belongs to that tree's OWN developer store. This is independent of
+    ASK_ASSETS_DIR and of where the running module was built, which is what
+    lets an installed binary review a working-tree skill and still land the
+    record in that checkout's developer store.
+    """
+    for parent in path.parents:
+        if parent.name == "skills" and parent.parent.name == "assets":
+            return parent
+    return None
+
+
+def _resolve_developer_base(skill_path, builtin_dir=None) -> Optional[Path]:
+    """The developer-store base dir for a skill, or None if user-domain.
+
+    Precedence:
+      1. An explicitly injected `builtin_dir` is authoritative: the skill is
+         developer-domain iff it is under that dir (tests rely on this).
+      2. Otherwise (production, builtin_dir=None) the developer domain is
+         resolved STRUCTURALLY from the content's own location (see
+         _structural_developer_base), then by the legacy candidate dirs as a
+         fallback for non-`assets/skills` layouts.
+    """
+    path = Path(skill_path).resolve()
+    if builtin_dir is not None:
+        base = Path(builtin_dir).resolve()
+        try:
+            path.relative_to(base)
+            return base
+        except ValueError:
+            return None
+    structural = _structural_developer_base(path)
+    if structural is not None:
+        return structural
+    for base in _builtin_dir_candidates():
+        try:
+            path.relative_to(base)
+            return base
+        except ValueError:
+            continue
+    return None
+
+
 def _builtin_dir_candidates() -> List[Path]:
     """Built-in skills dirs to consider for trust-domain routing, in order.
 
@@ -76,22 +156,20 @@ def resolve_store(skill_path, builtin_dir=None, custom_dir=None) -> Path:
 
     Content under a built-in (developer) skills dir belongs to the DEVELOPER
     store; everything else — custom skills, overrides, anything from outside
-    the developer dirs — belongs to the USER store. When builtin_dir is not
-    injected, every plausible built-in dir is considered (see
-    _builtin_dir_candidates) so ASK_ASSETS_DIR shadowing cannot misroute a
-    checkout review. Injecting the dirs keeps tests hermetic.
+    the developer dirs — belongs to the USER store.
+
+    Routing follows the CONTENT's actual location, never the runtime
+    environment: when builtin_dir is not injected, the developer domain is
+    found structurally (the innermost `<...>/assets/skills` ancestor of the
+    skill — see _resolve_developer_base), so `ask -e skill_lint
+    assets/skills/<name>/SKILL.md` lands in THAT checkout's developer store
+    even when run through the installed binary, whose ASK_ASSETS_DIR and
+    module location both point at the nix store. Injecting builtin_dir keeps
+    tests hermetic and authoritative.
     """
-    path = Path(skill_path).resolve()
-    if builtin_dir is not None:
-        bases = [Path(builtin_dir).resolve()]
-    else:
-        bases = _builtin_dir_candidates()
-    for base in bases:
-        try:
-            path.relative_to(base)
-            return base / STORE_FILENAME
-        except ValueError:
-            continue
+    base = _resolve_developer_base(skill_path, builtin_dir)
+    if base is not None:
+        return base / STORE_FILENAME
     if custom_dir is None:
         custom_dir = skills.default_custom_dir()
     else:
@@ -196,22 +274,37 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
     if mode == "off":
         return list(entries), []
 
-    # Pass the ORIGINAL dirs through: None means "resolve per skill via the
-    # candidate routing" (see _builtin_dir_candidates), so ASK_ASSETS_DIR
-    # shadowing cannot misroute a checkout skill to the user store.
-    b_dir = Path(builtin_dir) if builtin_dir is not None else None
-    c_dir = Path(custom_dir) if custom_dir is not None else None
-    # Bootstrap looks at EVERY plausible store location, not just one dir.
-    store_candidates = list(_builtin_dir_candidates() if b_dir is None else [b_dir])
-    store_candidates.append(c_dir if c_dir is not None else skills.default_custom_dir())
     notes: list = []
-    if mode == "enforce" and entries and not any((d / STORE_FILENAME).is_file() for d in store_candidates):
-        mode = "warn"
-        notes.append("[trust] no review stores found yet; gate is advisory — run `ask -e skill_lint <skill>` to approve skills and enable enforcement")
+    if mode == "enforce" and entries:
+        # Bootstrap fires only when NONE of the stores the entries would
+        # actually consult exists — resolved with the SAME routing the gate
+        # uses per skill, so a structural (checkout) developer store counts.
+        consulted = {
+            resolve_store(
+                skill.root if getattr(skill, "is_folder", False) else skill.path,
+                builtin_dir=builtin_dir, custom_dir=custom_dir,
+            )
+            for skill in entries
+        }
+        if not any(store.is_file() for store in consulted):
+            mode = "warn"
+            notes.append("[trust] no review stores found yet; gate is advisory — run `ask -e skill_lint <skill>` to approve skills and enable enforcement")
 
     kept = []
     for skill in entries:
         target = skill.root if getattr(skill, "is_folder", False) else skill.path
+        # Developer-domain hardening (checked BEFORE the hash verdict so an
+        # otherwise-matching record cannot smuggle an escaping symlink past):
+        # shipped skills must be self-contained. Custom/user skills keep full
+        # symlink flexibility and are never hard-rejected here. Domain
+        # resolution matches resolve_store, so a structural (checkout)
+        # developer store is recognized regardless of the runtime env.
+        if _resolve_developer_base(target, builtin_dir) is not None and _symlink_escapes(target, target):
+            notes.append(
+                f"[trust] '{skill.name}' contains a symlink escaping its folder; "
+                "blocked (shipped skills must be self-contained)"
+            )
+            continue
         verdict = trust_verdict(target, skill.name, builtin_dir=builtin_dir, custom_dir=custom_dir)
         if verdict == "trusted":
             kept.append(skill)

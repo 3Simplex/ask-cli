@@ -279,24 +279,84 @@ def scan_skills(builtin_dir: Optional[Path] = None, custom_dir: Optional[Path] =
 
 # --- hashing (used by later slices' review pipeline) ---
 
+# Nix rewrites script shebangs at build time: "#!/usr/bin/env bash" becomes
+# "#!/nix/store/<hash>-bash/bin/bash" (or similar). Both spellings are the
+# SAME interpreter intent, so the interpreter token — everything between
+# "#!" and the first argument — is replaced with a canonical placeholder
+# before hashing. The nix rewrite then no longer changes the hash, while
+# interpreter SWAPS (bash -> sh) and BODY changes still do. Files without a
+# shebang (markdown skills) hash their raw bytes exactly as before.
+_SHEBANG_INTERPRETER_PLACEHOLDER = b"#!<interpreter>"
+
+
+def _normalize_shebang(data: bytes) -> bytes:
+    """Canonicalize a shebang line so nix build rewrites don't change the hash.
+
+    Nix rewrites "#!/usr/bin/env bash" to "#!/nix/store/<hash>-bash/bin/bash"
+    (or similar). Both spellings name the SAME interpreter intent, so the
+    interpreter PATH is replaced with a canonical placeholder while the
+    interpreter IDENTITY (its basename) is kept. The shebang LINE is isolated
+    at the first newline; the body is preserved verbatim. Two forms:
+
+      "#!/usr/bin/env bash ..."  -> env form: the interpreter is the first
+                                     ARGUMENT ("bash"); "/usr/bin/env" is
+                                     discarded.
+      "#!/bin/bash ..."          -> direct form: the interpreter IS the path;
+                                     its basename ("bash") is the identity and
+                                     the path (incl. any nix store prefix) is
+                                     discarded.
+
+    Both normalize to "#!<interpreter>:<identity>", so the env form and the
+    nix-rewritten direct form AGREE, while a genuine swap (bash -> sh) and any
+    BODY change still differ. Any remaining shebang arguments are preserved.
+    Files without a shebang (markdown skills) are returned untouched, so their
+    existing hashes and review records remain valid.
+    """
+    if not data.startswith(b"#!"):
+        return data
+    # Isolate the shebang line (up to the first newline) from the body.
+    nl = data.find(b"\n")
+    line, body = (data, b"") if nl == -1 else (data[:nl], data[nl:])
+    tokens = line[2:].split()
+    if not tokens:
+        return _SHEBANG_INTERPRETER_PLACEHOLDER + body
+    # env form: interpreter is the first argument; direct form: the path.
+    if tokens[0] in (b"/usr/bin/env", b"env"):
+        interp = tokens[1] if len(tokens) > 1 else b""
+        args = tokens[2:]
+    else:
+        interp = tokens[0]
+        args = tokens[1:]
+    identity = interp.rsplit(b"/", 1)[-1]
+    canonical = _SHEBANG_INTERPRETER_PLACEHOLDER + b":" + identity
+    if args:
+        canonical += b" " + b" ".join(args)
+    return canonical + body
+
+
+def _hash_file_bytes(data: bytes) -> str:
+    """sha256 hex digest of a file's content, with the shebang normalized."""
+    return hashlib.sha256(_normalize_shebang(data)).hexdigest()
+
+
 def content_hash(path) -> str:
     """sha256 of a skill's content, in the review-record form 'sha256:<hex>'.
 
     Single-file skills hash the file's bytes. Folder skills hash a canonical
     manifest of every file under the root (sorted relative paths + per-file
     digests), so tampering with references/ or scripts/ is detected too.
-    Deterministic: same content in, same hash out.
+    Shebangs are normalized in both branches (see _SHEBANG_INTERPRETER_
+    PLACEHOLDER). Deterministic: same content in, same hash out.
     """
     p = Path(path)
     if p.is_file():
-        digest = hashlib.sha256(p.read_bytes()).hexdigest()
-        return f"sha256:{digest}"
+        return f"sha256:{_hash_file_bytes(p.read_bytes())}"
     if p.is_dir():
         entries = []
         for child in sorted(p.rglob("*"), key=lambda c: c.relative_to(p).as_posix()):
             if child.is_file():
                 rel = child.relative_to(p).as_posix()
-                entries.append(f"{rel}\n{hashlib.sha256(child.read_bytes()).hexdigest()}")
+                entries.append(f"{rel}\n{_hash_file_bytes(child.read_bytes())}")
         manifest = "\n".join(entries)
         return f"sha256:{hashlib.sha256(manifest.encode('utf-8')).hexdigest()}"
     raise FileNotFoundError(f"skill path does not exist: {p}")
