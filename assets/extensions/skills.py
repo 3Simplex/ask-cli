@@ -24,6 +24,7 @@ cache therefore lives on the agent object, keyed on the active state name
 """
 
 import re
+import uuid
 from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -35,6 +36,8 @@ from assets.extensions.base import BaseExtension
 
 _SPAN_RE = re.compile(r"<skillset>(.*?)</skillset>", re.IGNORECASE | re.DOTALL)
 _DEFAULT_DECLARATION_TTL = 3
+_ACTIVE_HEADING = "### ACTIVE SKILLS (task tier — loaded for the current declaration; follow these) ###"
+_LOADED_HEADING = "### LOADED SKILLS — FOLLOW THESE ###"
 
 _PROTOCOL_LINE = (
     "A skill's instructions are not active until loaded. If a task matches a "
@@ -58,6 +61,40 @@ def _dedupe(items: List[str]) -> List[str]:
             seen.add(item)
             out.append(item)
     return out
+
+
+def _strip_frontmatter(text: str) -> str:
+    """Remove the leading `---` fence block; return the body.
+
+    Local to the extension module on purpose: assets/core/skills.py stays
+    untouched (its parse_frontmatter governs STRUCTURE; this only cuts the
+    fence for BODY rendering). Tolerant: a file without a frontmatter fence
+    is returned as-is (the scanner would have rejected it anyway).
+    """
+    lines = text.splitlines()
+    if not lines or lines[0].strip() != "---":
+        return text
+    for i in range(1, len(lines)):
+        if lines[i].strip() == "---":
+            return "\n".join(lines[i + 1:])
+    return text
+
+
+def _load_body(skill, agent=None) -> Tuple[str, Optional[str]]:
+    """Read a skill's body (frontmatter stripped). Returns (body, error|None)."""
+    if not skill.path:
+        return "", "no file path"
+    try:
+        text = Path(skill.path).read_text(encoding="utf-8", errors="replace")
+    except OSError as exc:
+        return "", str(exc)
+    body = _strip_frontmatter(text).strip()
+    if agent is not None and hasattr(agent, "_truncate_provider_output"):
+        try:
+            body = agent._truncate_provider_output(body)
+        except Exception:
+            pass
+    return body, None
 
 
 def _console_note(message: str) -> None:
@@ -88,7 +125,9 @@ class SkillsExtension(BaseExtension):
         """Return (ScanResult|None, error|None), rescanning only on state change."""
         state = getattr(agent, "state_name", None)
         cache = getattr(agent, "_skills_catalog_cache", None)
-        if isinstance(cache, dict) and cache.get("state") == state:
+        # Cache hits only for successful scans; a failed scan retries next turn
+        # instead of poisoning the state until a transition.
+        if isinstance(cache, dict) and cache.get("state") == state and cache.get("result") is not None:
             return cache.get("result"), cache.get("error")
 
         builtin = self.config.get("builtin_dir")
@@ -116,10 +155,15 @@ class SkillsExtension(BaseExtension):
             return ""
         entries = [s for s in result.skills if s.valid]
         notes = list(result.notes)
+        wl_lines, wl_notes = self._whitelist_section(agent, result)
         if not entries:
-            if not notes:
-                return ""
-            return f"- `skills`: catalog is empty; scan notes: {'; '.join(notes[:5])}"
+            head = "- `skills`: catalog is empty"
+            if notes:
+                head += f"; scan notes: {'; '.join(notes[:5])}"
+            tail = []
+            if wl_notes:
+                tail.append("  Whitelist notes: " + "; ".join(wl_notes[:5]))
+            return "\n".join([head] + tail) if (notes or wl_notes) else ""
 
         lines = ["- `skills` (situational capabilities — NOT callable tools):"]
         for skill in entries:
@@ -133,9 +177,55 @@ class SkillsExtension(BaseExtension):
             f"catalog above. Declarations expire after {self.declaration_ttl} turns; "
             f"re-declare each turn you need them."
         )
+        lines.extend(wl_lines)
+        if wl_notes:
+            lines.append("  Whitelist notes: " + "; ".join(wl_notes[:5]))
         if notes:
             lines.append(f"  Scan notes: {'; '.join(notes[:5])}")
         return "\n".join(lines)
+
+    def _whitelist_section(self, agent, result) -> Tuple[List[str], List[str]]:
+        """Render whitelisted skill bodies (agent/state tier). Returns (lines, notes).
+
+        Config key "whitelist": list of skill names; agent->state config merge
+        makes a state list REPLACE the agent list (same replacement semantics
+        as allowed_tools). Full bodies render under a clear heading; only the
+        SKILL.md/<name>.md body is injected — references/ files are NEVER
+        included (progressive disclosure level 3: read on demand). Unknown,
+        invalid, or unreadable names degrade to compact notes, never a crash.
+        """
+        raw = self.config.get("whitelist")
+        if raw is None:
+            return [], []
+        if not isinstance(raw, list) or not all(isinstance(n, str) and n.strip() for n in raw):
+            _console_note("config 'whitelist' must be a list of skill names; ignoring")
+            return [], []
+        names = _dedupe([n.strip() for n in raw])
+        if not names:
+            return [], []
+        catalog = {s.name: s for s in (result.skills if result is not None else [])}
+        lines = [
+            "",
+            _LOADED_HEADING,
+            "(whitelist tier — full bodies injected; references are NOT included — "
+            "read them on demand if a task needs them)",
+        ]
+        notes: List[str] = []
+        for name in names:
+            entry = catalog.get(name)
+            if entry is None:
+                notes.append(f"'{name}' is not in the skill catalog (skipped)")
+                continue
+            body, err = _load_body(entry, agent)
+            if err:
+                notes.append(f"'{name}' body unreadable: {err} (skipped)")
+                continue
+            if not body.strip():
+                notes.append(f"'{name}' has an empty body (skipped)")
+                continue
+            lines.append(f"#### {name}")
+            lines.append(body.strip())
+        return lines, notes
 
     # --- declaration handling ---
 
@@ -251,3 +341,138 @@ class SkillsExtension(BaseExtension):
                 if names:
                     cleaned = cleaned.rstrip() + f"\n\n*▸ active skillset: {', '.join(names)}*"
         return cleaned
+
+    # --- task-tier body injection (sync_history hook) ---
+
+    def sync_history(self, internal_msgs, agent):
+        """Reconcile the task-tier body snapshot with the latest live declaration.
+
+        Called once per turn (ask.py, right after sync_context_snapshots).
+        Single source of truth = the history blocks: the active set is the
+        names of the LATEST non-expired <skillset> declaration block — never
+        an instance attribute (extensions are re-instantiated on every
+        get_active_extensions call).
+        """
+        try:
+            self._sync_bodies(internal_msgs, agent)
+        except Exception as exc:
+            _console_note(f"body sync failed: {exc}")
+
+    @staticmethod
+    def _latest_declaration_names(internal_msgs) -> List[str]:
+        """Names from the latest non-expired skillset block (reverse scan)."""
+        for m in reversed(internal_msgs):
+            if m.get("gc") or m.get("tombstone"):
+                continue
+            blocks = m.get("blocks")
+            if not isinstance(blocks, list):
+                continue
+            for b in reversed(blocks):
+                if isinstance(b, dict) and b.get("type") == "skillset" and not b.get("expired"):
+                    names = b.get("skill_names")
+                    return list(names) if isinstance(names, list) else []
+        return []
+
+    @staticmethod
+    def _live_snapshot(internal_msgs):
+        """The current skills body snapshot message, if any is live on the wire."""
+        for m in internal_msgs:
+            if (m.get("role") == "context" and m.get("extension") == "skills"
+                    and not m.get("gc") and not m.get("tombstone")
+                    and any(isinstance(b, dict) and not b.get("expired")
+                            for b in m.get("blocks") or [])):
+                return m
+        return None
+
+    def _sync_bodies(self, internal_msgs, agent):
+        if not isinstance(internal_msgs, list):
+            return
+        names = _dedupe(self._latest_declaration_names(internal_msgs))
+        snapshot = self._live_snapshot(internal_msgs)
+        journal = getattr(getattr(agent, "ctx", None), "journal", None)
+
+        # Empty active set (no live declaration, or an empty declaration):
+        # SILENT removal — expire the snapshot's blocks so projection drops the
+        # message from the wire with no tombstone and no marker text (§8).
+        if not names:
+            if snapshot is not None:
+                for b in snapshot.get("blocks") or []:
+                    if isinstance(b, dict):
+                        b["expired"] = True
+                if journal:
+                    journal.record("SKILL_BODIES_REMOVED", {
+                        "names": snapshot.get("skill_names") or [],
+                        "turn": getattr(agent, "_turn_count", 0),
+                        "state": getattr(agent, "state_name", None),
+                    })
+            return
+
+        result, _error = self._catalog(agent)
+        if result is None:
+            # Catalog unavailable: leave history untouched (the last good
+            # snapshot stays) rather than replacing bodies with notes.
+            return
+        catalog = {s.name: s for s in result.skills}
+        sections = [_ACTIVE_HEADING]
+        notes: List[str] = []
+        for name in names:
+            entry = catalog.get(name)
+            if entry is None:
+                notes.append(f"'{name}' is not in the skill catalog (skipped)")
+                continue
+            body, err = _load_body(entry, agent)
+            if err:
+                notes.append(f"'{name}' body unreadable: {err} (skipped)")
+                continue
+            if not body.strip():
+                notes.append(f"'{name}' has an empty body (skipped)")
+                continue
+            sections.append(f"#### {name}\n{body.strip()}")
+        if notes:
+            sections.append("Notes: " + "; ".join(notes))
+        content = "\n\n".join(sections)
+
+        if snapshot is not None:
+            if snapshot.get("content") == content:
+                return  # unchanged set -> wire untouched (prefix cache preserved)
+            for b in snapshot.get("blocks") or []:
+                if isinstance(b, dict):
+                    b["expired"] = True
+
+        block = {
+            "type": "tool_result",
+            "content": content,
+            "states": None,
+            "ttl": None,
+            "origin_state": getattr(agent, "state_name", "none"),
+            "extension": "skills",
+            "visible_to_user": False,
+            "expired": False,
+            "remaining_turns": None,
+        }
+        snapshot_msg = {
+            "id": f"skl_{uuid.uuid4().hex[:6]}",
+            "role": "context",
+            "synthetic_context": True,
+            "call_id": f"call_skl_{uuid.uuid4().hex[:8]}",
+            "extension": "skills",
+            "skill_names": names,
+            "origin_state": getattr(agent, "state_name", "none"),
+            "gc": False,
+            "content": content,
+            "blocks": [block],
+        }
+        # Mirror sync_context_snapshots' insertion rule: keep an unanswered
+        # user query as the final prompt turn.
+        if internal_msgs and internal_msgs[-1].get("role") == "user":
+            internal_msgs.insert(len(internal_msgs) - 1, snapshot_msg)
+        else:
+            internal_msgs.append(snapshot_msg)
+        if journal:
+            journal.record("SKILL_ACTIVATED", {
+                "names": names,
+                "replacement": snapshot is not None,
+                "content_chars": len(content),
+                "turn": getattr(agent, "_turn_count", 0),
+                "state": getattr(agent, "state_name", None),
+            })

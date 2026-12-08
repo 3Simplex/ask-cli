@@ -49,6 +49,16 @@ class BaseExtension:
         """Optionally filter/transform assistant text before console rendering."""
         return text
 
+    def sync_history(self, internal_msgs: list, agent) -> None:
+        """Optional: reconcile harness-managed history with agent state.
+
+        Called once per turn, right after the context-snapshot sync and before
+        the payload is built. Implementations may append, replace, or expire
+        synthetic tail messages; keep mutations in the tail zone so the KV
+        prefix cache survives. Default: no-op.
+        """
+        pass
+
 
 class BaseToolExtension(BaseExtension):
     """Convenience base for extensions targeting a declared subset of tools."""

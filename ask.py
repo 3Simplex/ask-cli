@@ -880,6 +880,8 @@ async def main():
 
         fresh_ctx = await agent._resolve_context()
         agent.sync_context_snapshots(internal_msgs, fresh_ctx)
+        for ext in agent.get_active_extensions():
+            ext.sync_history(internal_msgs, agent)
 
         # Proactively measure tokens after syncing context snapshots
         if ctx.config.get("model"):
