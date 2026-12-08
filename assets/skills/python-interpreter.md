@@ -56,3 +56,4 @@ full discovered suite under env.
 - No `pytest` anywhere; the suite is stdlib `unittest`.
 - Run from repo root with `PYTHONPATH="$PWD"` so `assets.*` resolves.
 - Don't hardcode store hashes in scripts; glob `*python3-<ver>*` at runtime.
+<!-- END OF SKILL -->

@@ -44,6 +44,13 @@ The body is dense, imperative markdown. In the **folder** form, `SKILL.md` is a 
 (executed, never loaded). This is progressive disclosure: a task that only needs one
 branch never loads the others.
 
+Every skill's entry file must end with the end-of-file marker `<!-- END OF SKILL -->`
+as its final non-empty line. The marker lets `skill_lint` verify — deterministically —
+that the entire file was within the reviewed portion before issuing a verdict: a file
+missing the marker, or too large for the review to reach it, **fails** review instead of
+being silently truncated and passed. (Approvals recorded before this policy are
+grandfathered; the marker is enforced at the next review of any skill.)
+
 ## Storage & directories
 
 | Location | Purpose | Trust domain |

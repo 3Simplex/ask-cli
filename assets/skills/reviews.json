@@ -2,7 +2,7 @@
   "nixos-generation": {
     "author": "Clayton W.",
     "evaluator_version": "skill_lint@1.0.0",
-    "hash": "sha256:59d711bff9c9382ddf798181f1571c61c40562608fd3d0a10ddfde9aa2536c6b",
+    "hash": "sha256:925b74e72e6ca0253b6eaa1ce6a71c489df801ddb8c191dd5cf874d73654ae97",
     "reviewed_at": "2026-12-08T18:50:42.447053+00:00",
     "verdict": "PASS",
     "version": "1.0.0"
@@ -10,7 +10,7 @@
   "python-interpreter": {
     "author": "Clayton W.",
     "evaluator_version": "skill_lint@1.0.0",
-    "hash": "sha256:b15a3716b243968aec2e0527b3c0dc8eb501aa0b3362c3b400dbccfc2523aa34",
+    "hash": "sha256:6cee6218b5175673c9ca27f9d40ed29a7c48aac030901ce3206fee0c13eea272",
     "reviewed_at": "2026-12-08T13:33:05.050937+00:00",
     "verdict": "PASS",
     "version": "1.0.0"

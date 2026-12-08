@@ -35,6 +35,15 @@ from . import defaults
 REQUIRED_FIELDS = ("name", "description", "version")
 KNOWN_FIELDS = ("name", "description", "version", "author", "authored", "license")
 
+# Required terminator for reviewable skills: the skill's entry file (the
+# <name>.md / SKILL.md body) must END with this marker as its final
+# non-empty line. skill_lint verifies the marker was reached within the
+# reviewable portion of the file, so a PASS verdict always covers the FULL
+# content — a truncated file can never be approved. Approvals recorded
+# before this policy are grandfathered (their records stay valid); the
+# marker is enforced at the next review of any skill.
+SKILL_EOF_MARKER = "<!-- END OF SKILL -->"
+
 _SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 _KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*):(.*)$")
 

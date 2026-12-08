@@ -27,7 +27,7 @@ from assets.core.skill_review import (
     resolve_store,
     write_record,
 )
-from assets.core.skills import content_hash
+from assets.core.skills import SKILL_EOF_MARKER, content_hash
 
 
 def skill_file(name, version="1.0.0", body=None):
@@ -43,6 +43,7 @@ def skill_file(name, version="1.0.0", body=None):
         "license: MIT\n"
         "---\n"
         f"{body}\n"
+        f"{SKILL_EOF_MARKER}\n"
     )
 
 
@@ -502,6 +503,72 @@ class SkillAuditLogTests(ReviewFixture):
         asyncio.run(skill_hash_handler(ctx, "skill_lint", {}, EvalResult(status="PASS", reasoning="x")))
         self.assertEqual(self._read_audit(ctx), [])
         self.assertFalse(self.user_store().exists())
+
+
+class ReviewCoveragePolicyTests(ReviewFixture):
+    """skill_lint must never PASS a file it did not fully read: the
+    end-of-file marker is required as the final non-empty line, and files
+    over the review cap FAIL before any LLM call. Silent truncation-and-pass
+    is gone — an incomplete review can no longer mint a trust record."""
+
+    def _dispatch(self, ctx, path, passed=True):
+        calls = []
+        requests.post = _stub_llm(passed, calls)
+        result = asyncio.run(dispatch_evaluator(ctx, "skill_lint", {
+            "skill_path": str(path),
+            "builtin_dir": str(self.builtin),
+            "custom_dir": str(self.custom),
+        }))
+        return result, calls
+
+    def test_missing_eof_marker_fails_without_llm_call(self):
+        path = self.root / "nomarker.md"
+        path.write_text(
+            "---\nname: nomarker\ndescription: >\n  Use when tested. Not for other things.\n"
+            "version: 1.0.0\n---\n# body without the marker\n"
+        )
+        ctx = self.make_ctx()
+        result, calls = self._dispatch(ctx, path)
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("end-of-file marker", result.reasoning)
+        self.assertEqual(calls, [], "no LLM call for a marker-less skill")
+        self.assertFalse(self.user_store().exists())
+
+    def test_marker_must_be_the_final_line(self):
+        # Content AFTER the marker means the file was not properly terminated.
+        path = self.root / "midmarker.md"
+        path.write_text(
+            "---\nname: midmarker\ndescription: >\n  Use when tested. Not for other things.\n"
+            "version: 1.0.0\n---\n# body\n<!-- END OF SKILL -->\nsmuggled tail content\n"
+        )
+        ctx = self.make_ctx()
+        result, calls = self._dispatch(ctx, path)
+        self.assertEqual(result.status, "FAIL")
+        self.assertEqual(calls, [])
+
+    def test_oversized_skill_fails_without_llm_call(self):
+        # Properly terminated but over the cap: the marker is unreachable
+        # within the reviewed portion -> FAIL, never a truncated PASS.
+        path = self.root / "huge.md"
+        path.write_text(
+            "---\nname: huge\ndescription: >\n  Use when tested. Not for other things.\n"
+            "version: 1.0.0\n---\n# body\n" + ("x" * 9000) + f"\n{SKILL_EOF_MARKER}\n"
+        )
+        ctx = self.make_ctx()
+        result, calls = self._dispatch(ctx, path)
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("review limit", result.reasoning)
+        self.assertEqual(calls, [], "no LLM call for an over-cap skill")
+        self.assertFalse(self.user_store().exists())
+
+    def test_complete_small_skill_reaches_the_llm(self):
+        path = self.write(self.custom, "small")  # fixture ends with the marker
+        ctx = self.make_ctx()
+        result, calls = self._dispatch(ctx, path, passed=True)
+        self.assertEqual(result.status, "PASS")
+        self.assertEqual(len(calls), 1, "the LLM reviewed the complete file")
+        self.assertIn(SKILL_EOF_MARKER, calls[0])  # marker visible to the reviewer
+        self.assertIn("small", load_records(self.user_store()))  # PASS -> recorded
 
 
 if __name__ == "__main__":

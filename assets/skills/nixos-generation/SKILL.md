@@ -31,3 +31,4 @@ it. Executable helpers live in `scripts/` and are *run*, never loaded.
 ## Rules of thumb
 - Preview garbage collection with `--dry-run` before committing with `-d`.
 - Never GC a generation you might still need to roll back to.
+<!-- END OF SKILL -->
