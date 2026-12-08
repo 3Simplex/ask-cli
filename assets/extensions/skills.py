@@ -18,9 +18,12 @@ re-loadable via the catalog, so silent removal is safe here where it would
 not be for unique tool results.
 
 Caching: get_active_extensions() re-instantiates extensions on every call,
-so instance-level caches would not survive between hooks. The catalog scan
-cache therefore lives on the agent object, keyed on the active state name
-(design §6: catalog is stable within a state; rescan only on transition).
+so any cache lives on the agent object. The catalog cache keeps the returned
+ScanResult OBJECT stable across turns with identical content (fingerprint
+compare), preserving prompt-prefix stability — but a fresh scan runs every
+call, so mid-session installs, approvals, and removals surface on the next
+turn without a state transition (revised design: the original state-keyed
+cache hid mid-session changes until a transition).
 
 Slice 5 adds the RUNTIME TRUST GATE (design §11): after each scan, catalog
 entries are checked against their trust-domain review stores (skill_review.
@@ -142,15 +145,36 @@ class SkillsExtension(BaseExtension):
 
     # --- catalog (cached on the agent, keyed on the active state) ---
 
-    def _catalog(self, agent) -> Tuple[Optional[Any], Optional[str]]:
-        """Return (ScanResult|None, error|None), rescanning only on state change."""
-        state = getattr(agent, "state_name", None)
-        cache = getattr(agent, "_skills_catalog_cache", None)
-        # Cache hits only for successful scans; a failed scan retries next turn
-        # instead of poisoning the state until a transition.
-        if isinstance(cache, dict) and cache.get("state") == state and cache.get("result") is not None:
-            return cache.get("result"), cache.get("error")
+    @staticmethod
+    def _result_fingerprint(result) -> Tuple:
+        """Comparable identity of a ScanResult: catalog entries + notes.
 
+        Two scans with the same fingerprint render identical prompt sections,
+        so the cached object can be returned unchanged (prompt-prefix stable)
+        even though a fresh scan ran.
+        """
+        skills_fp = tuple(
+            (s.name, s.version, s.source, str(s.path), s.valid, tuple(s.errors))
+            for s in result.skills
+        )
+        return (skills_fp, tuple(result.notes))
+
+    def _catalog(self, agent) -> Tuple[Optional[Any], Optional[str]]:
+        """Return (ScanResult|None, error|None) from a FRESH scan each call.
+
+        Scans are cheap (a few small file reads plus per-skill hashing in the
+        gate), so the cache no longer gates WHETHER to scan — it only keeps
+        the returned object stable: when a fresh scan fingerprints IDENTICAL
+        to the cached result, the cached object is returned so the rendered
+        catalog (and therefore the prompt prefix) is byte-stable across turns.
+        When it differs — a skill was installed, approved, removed, or tampered
+        with mid-session — the fresh result is adopted, so mid-session changes
+        surface on the next turn WITHOUT requiring a state transition (the old
+        state-keyed cache hid them until a transition; that was Bug 1).
+
+        A failed scan is never cached as a hit: the next call retries instead
+        of poisoning the state.
+        """
         builtin = self.config.get("builtin_dir")
         custom = self.config.get("custom_dir")
         error = None
@@ -180,7 +204,13 @@ class SkillsExtension(BaseExtension):
                     _console_note(f"'{blocked}' is blocked by the trust gate; see the skills catalog trust notes")
             except Exception as exc:  # a gate crash must never fail a run: fail OPEN
                 _console_note(f"trust gate failed open (catalog unfiltered): {exc}")
-        agent._skills_catalog_cache = {"state": state, "result": result, "error": error}
+
+        fp = self._result_fingerprint(result) if result is not None else None
+        cache = getattr(agent, "_skills_catalog_cache", None)
+        if (result is not None and isinstance(cache, dict)
+                and cache.get("result") is not None and cache.get("fp") == fp):
+            return cache["result"], cache["error"]  # identical: keep the stable object
+        agent._skills_catalog_cache = {"fp": fp, "result": result, "error": error}
         return result, error
 
     # --- system prompt injection ---

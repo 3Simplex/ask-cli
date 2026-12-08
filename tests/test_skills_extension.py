@@ -119,21 +119,36 @@ class CatalogInjectionTests(FixtureMixin):
         ext = _skills_ext(agent)
         self.assertEqual(ext.prompt_instructions(agent, {}, ["read"], interactive=True), "")
 
-    def test_no_rescan_within_state_rescan_on_state_change(self):
+    def test_mid_session_changes_visible_next_turn_and_state_change_rescans(self):
         (self.builtin / "beta.md").write_text(_skill_file("beta"))
         agent = self.make_agent()
         ext = _skills_ext(agent)
         out1 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
         self.assertIn("beta", out1)
         self.assertNotIn("alpha", out1)
-        # install a new skill mid-state: catalog must NOT change (design §6)
+        # A skill installed mid-state becomes visible on the NEXT TURN — no
+        # state transition required (revised cache: fresh scan + fingerprint
+        # compare; the old state-keyed cache hid mid-session changes).
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
         out2 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
-        self.assertNotIn("alpha", out2)
-        # state change forces a rescan
+        self.assertIn("alpha", out2)
+        # State change still rescans; unchanged filesystem -> identical render
         agent.state_name = "s2"
         out3 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
         self.assertIn("alpha", out3)
+
+    def test_identical_catalog_renders_byte_identically_across_turns(self):
+        # Prefix-stability contract: an unchanged filesystem must produce
+        # byte-identical prompt sections turn after turn (the fingerprint
+        # compare serves the CACHED OBJECT so rendering never churns).
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        ext = _skills_ext(agent)
+        out1 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        out2 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        out3 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertEqual(out1, out2)
+        self.assertEqual(out2, out3)
 
     def test_non_interactive_returns_empty_string(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))

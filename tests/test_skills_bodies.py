@@ -195,16 +195,18 @@ class WhitelistTierTests(BodyFixtureMixin):
         # level-3 disclosure: references are read on demand, never injected
         self.assertNotIn("GAMMA-SECRET-REF", system)
 
-    def test_unreadable_body_skipped_with_note(self):
+    def test_deleted_skill_leaves_catalog_on_next_turn(self):
+        # Fresh scan each turn: a skill removed from disk leaves the catalog
+        # immediately — no stale entry survives until a state transition.
         path = self.write_skill("alpha", body="ALPHA-BODY")
         agent = self.make_agent(skills_config={"whitelist": ["alpha"]})
-        # prime the catalog cache (file exists), then delete it
-        self.payload(agent, [{"role": "user", "content": "hi"}])
+        system1 = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
+        self.assertIn("ALPHA-BODY", system1)
         path.unlink()
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertIn("Whitelist notes:", system)
-        self.assertIn("'alpha' body unreadable", system)
-        self.assertNotIn("ALPHA-BODY", system)
+        system2 = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
+        self.assertNotIn("ALPHA-BODY", system2)
+        self.assertIn("Whitelist notes:", system2)
+        self.assertIn("'alpha' is not in the skill catalog", system2)
 
     def test_no_whitelist_no_loaded_section(self):
         self.write_skill("alpha")
@@ -343,16 +345,18 @@ class TaskTierBodyTests(BodyFixtureMixin):
         self.assertNotIn("ALPHA-BODY", texts)
 
     def test_missing_body_file_note_no_crash(self):
+        # Fresh-scan semantics: a body deleted after declaration leaves the
+        # catalog on the next sync, so the skill degrades to a catalog-miss
+        # note — graceful, no crash, and the body is never injected.
         path = self.write_skill("alpha", body="ALPHA-BODY")
         agent = self.make_agent()
         msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")  # primes catalog
+        self.declare(agent, msgs, "<skillset>alpha</skillset>")  # scanned while present
         path.unlink()
         self.sync(agent, msgs)
         snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        self.assertIn("'alpha' body unreadable", snapshot["content"])
+        self.assertIn("'alpha' is not in the skill catalog", snapshot["content"])
         texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertIn("body unreadable", texts)
         self.assertNotIn("ALPHA-BODY", texts)
 
     def test_cache_property_identical_payloads(self):
