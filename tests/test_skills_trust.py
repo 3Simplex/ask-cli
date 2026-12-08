@@ -1,0 +1,373 @@
+"""Slice 5 tests: the runtime trust gate — trust_verdict, apply_trust_gate,
+the enforce/warn/off policies, the no-store bootstrap, folder-hash
+consistency, and the gate's effect on the catalog / declaration / whitelist
+paths.
+
+Contract source: .scratch/skills-design.md §11 (trust & approval). All
+fixtures are hermetic (temp dirs via extension config); nothing reads the
+real assets/skills or ~.
+"""
+import json
+import tempfile
+import unittest
+from pathlib import Path
+
+from assets.agent import Agent
+from assets.core.skill_review import (
+    apply_trust_gate,
+    make_record,
+    resolve_store,
+    trust_verdict,
+    write_record,
+)
+from assets.core.skills import content_hash
+
+
+def skill_file(name, version="1.0.0", body=None):
+    body = body if body is not None else f"# {name} body\nFollow the {name} procedure."
+    return (
+        "---\n"
+        f"name: {name}\n"
+        "description: >\n"
+        f"  Use when the task needs thing {name}. Not for unrelated tasks.\n"
+        f"version: {version}\n"
+        "author: Tester\n"
+        "authored: 2026-12-07\n"
+        "license: MIT\n"
+        "---\n"
+        f"{body}\n"
+    )
+
+
+class _RecordingJournal:
+    def __init__(self):
+        self.events = []
+
+    def record(self, event_type, data):
+        self.events.append((event_type, data))
+
+
+class _StubCtx:
+
+    def __init__(self):
+        self.config = {"model": "test-model"}
+        self.active_routine = None
+        self.journal = _RecordingJournal()
+
+    def get_token_budget(self):
+        return 4000
+
+
+class TrustFixture(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.builtin = self.root / "builtin"
+        self.custom = self.root / "custom"
+        self.builtin.mkdir()
+        self.custom.mkdir()
+        self.addCleanup(self._tmp.cleanup)
+
+    def write_skill(self, name, where=None, body=None, version="1.0.0"):
+        where = where or self.builtin
+        path = where / f"{name}.md"
+        path.write_text(skill_file(name, version=version, body=body))
+        return path
+
+    def write_folder_skill(self, name, where=None, body=None):
+        where = where or self.builtin
+        d = where / name
+        (d / "references").mkdir(parents=True)
+        (d / "scripts").mkdir()
+        (d / "SKILL.md").write_text(skill_file(name, body=body or f"# {name} folder body"))
+        (d / "references" / "r.md").write_text("reference content")
+        (d / "scripts" / "s.sh").write_text("#!/bin/sh\n")
+        return d
+
+    def approve(self, skill_path):
+        """Record a PASS verdict for a skill via the real pipeline helpers."""
+        name, record = make_record(skill_path)
+        store = resolve_store(skill_path, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, name, record)
+        return record
+
+    def dev_store(self):
+        return self.builtin / "reviews.json"
+
+    def user_store(self):
+        return self.custom / "reviews.json"
+
+
+class TrustVerdictTests(TrustFixture):
+    def test_trusted_when_record_hash_matches(self):
+        path = self.write_skill("alpha")
+        self.approve(path)
+        self.assertEqual(
+            trust_verdict(path, "alpha", builtin_dir=self.builtin, custom_dir=self.custom),
+            "trusted",
+        )
+
+    def test_unapproved_when_no_record(self):
+        path = self.write_skill("alpha")
+        self.assertEqual(
+            trust_verdict(path, "alpha", builtin_dir=self.builtin, custom_dir=self.custom),
+            "unapproved",
+        )
+
+    def test_tampered_when_content_changes_after_approval(self):
+        path = self.write_skill("alpha", body="ORIGINAL")
+        self.approve(path)
+        # tamper: change the body after approval
+        path.write_text(skill_file("alpha", body="TAMPERED CONTENT"))
+        self.assertEqual(
+            trust_verdict(path, "alpha", builtin_dir=self.builtin, custom_dir=self.custom),
+            "tampered",
+        )
+
+    def test_unreadable_when_file_missing(self):
+        path = self.write_skill("alpha")
+        path.unlink()
+        self.assertEqual(
+            trust_verdict(path, "alpha", builtin_dir=self.builtin, custom_dir=self.custom),
+            "unreadable",
+        )
+
+    def test_custom_skill_checked_against_user_store(self):
+        path = self.write_skill("beta", where=self.custom)
+        self.approve(path)
+        # the record landed in the USER store, not the developer store
+        self.assertTrue(self.user_store().is_file())
+        self.assertFalse(self.dev_store().exists())
+        self.assertEqual(
+            trust_verdict(path, "beta", builtin_dir=self.builtin, custom_dir=self.custom),
+            "trusted",
+        )
+
+
+class ApplyTrustGateTests(TrustFixture):
+    def test_off_mode_keeps_everything_silently(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        kept, notes = apply_trust_gate(
+            _scan(self.builtin, self.custom).skills, "off",
+            builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        self.assertEqual(sorted(s.name for s in kept), ["alpha", "beta"])
+        self.assertEqual(notes, [])
+
+    def test_enforce_blocks_unapproved_when_a_store_exists(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")          # never approved
+        self.approve(self.builtin / "alpha.md")   # creates the developer store
+        result = _scan(self.builtin, self.custom)
+        kept, notes = apply_trust_gate(
+            result.skills, "enforce", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        self.assertEqual([s.name for s in kept], ["alpha"])
+        self.assertTrue(any("'beta'" in n and "blocked" in n for n in notes), notes)
+        # bootstrap note must NOT appear (a store exists)
+        self.assertFalse(any("no review stores" in n for n in notes), notes)
+
+    def test_enforce_blocks_tampered(self):
+        path = self.write_skill("alpha", body="ORIGINAL")
+        self.approve(path)
+        path.write_text(skill_file("alpha", body="TAMPERED"))
+        result = _scan(self.builtin, self.custom)
+        kept, notes = apply_trust_gate(
+            result.skills, "enforce", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        self.assertEqual(kept, [])
+        self.assertTrue(any("'alpha'" in n and "tampered" in n and "blocked" in n for n in notes), notes)
+
+    def test_warn_allows_unapproved_with_note_and_blocks_tampered(self):
+        ok = self.write_skill("alpha")
+        bad = self.write_skill("beta", body="ORIGINAL")
+        self.approve(bad)
+        bad.write_text(skill_file("beta", body="TAMPERED"))
+        self.approve(ok)  # ensures a store exists so this is not the bootstrap path
+        # now make beta tampered again relative to its (stale) approval
+        result = _scan(self.builtin, self.custom)
+        kept, notes = apply_trust_gate(
+            result.skills, "warn", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        names = sorted(s.name for s in kept)
+        # alpha was approved after... actually re-derive: alpha approved (trusted),
+        # beta tampered (blocked even in warn).
+        self.assertIn("alpha", names)
+        self.assertNotIn("beta", names)
+        self.assertTrue(any("tampered" in n for n in notes), notes)
+
+    def test_bootstrap_enforce_without_stores_degrades_to_advisory(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        # No review stores at all.
+        self.assertFalse(self.dev_store().exists())
+        self.assertFalse(self.user_store().exists())
+        result = _scan(self.builtin, self.custom)
+        kept, notes = apply_trust_gate(
+            result.skills, "enforce", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        # both allowed (advisory), with a bootstrap note
+        self.assertEqual(sorted(s.name for s in kept), ["alpha", "beta"])
+        self.assertTrue(any("no review stores" in n for n in notes), notes)
+        self.assertTrue(any("not yet reviewed" in n for n in notes), notes)
+
+    def test_bootstrap_does_not_fire_when_user_store_exists(self):
+        self.write_skill("alpha", where=self.custom)
+        self.approve(self.custom / "alpha.md")   # user store now exists
+        self.write_skill("beta")                 # builtin, unapproved
+        result = _scan(self.builtin, self.custom)
+        kept, notes = apply_trust_gate(
+            result.skills, "enforce", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        # enforce is fully active: beta (unapproved builtin) is blocked, alpha trusted
+        self.assertEqual([s.name for s in kept], ["alpha"])
+        self.assertFalse(any("no review stores" in n for n in notes), notes)
+
+    def test_invalid_mode_falls_back_to_enforce(self):
+        self.write_skill("alpha")
+        self.approve(self.builtin / "alpha.md")  # store exists -> enforce active
+        result = _scan(self.builtin, self.custom)
+        kept, notes = apply_trust_gate(
+            result.skills, "bogus-mode", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        # bogus -> enforce; alpha is approved so kept; no unapproved skills to block
+        self.assertEqual([s.name for s in kept], ["alpha"])
+
+    def test_empty_entries_produce_no_notes(self):
+        kept, notes = apply_trust_gate([], "enforce", builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(kept, [])
+        self.assertEqual(notes, [])
+
+
+class FolderHashConsistencyTests(TrustFixture):
+    def test_make_record_and_gate_agree_on_folder_skills(self):
+        d = self.write_folder_skill("gamma")
+        # make_record hashes the FOLDER (via SKILL.md -> parent), gate uses skill.root
+        name, record = make_record(d / "SKILL.md")
+        self.assertEqual(name, "gamma")
+        gate_hash = content_hash(d)
+        self.assertEqual(record["hash"], gate_hash)
+        # and the verdict agrees once recorded
+        write_record(self.dev_store(), name, record)
+        self.assertEqual(
+            trust_verdict(d, "gamma", builtin_dir=self.builtin, custom_dir=self.custom),
+            "trusted",
+        )
+
+    def test_folder_tamper_via_reference_is_detected(self):
+        d = self.write_folder_skill("gamma")
+        self.approve(d / "SKILL.md")
+        # tamper a reference file, not SKILL.md
+        (d / "references" / "r.md").write_text("MALICIOUS REFERENCE")
+        self.assertEqual(
+            trust_verdict(d, "gamma", builtin_dir=self.builtin, custom_dir=self.custom),
+            "tampered",
+        )
+
+
+class CatalogGateIntegrationTests(TrustFixture):
+    def _agent(self, trust=None, extra=None):
+        a = Agent.__new__(Agent)
+        a.name = "trust_catalog_test"
+        a.state_name = "s1"
+        a.states = {"s1": {"allowed_tools": ["read", "set_state"]}}
+        a.dynamic_states = {}
+        cfg = {"builtin_dir": str(self.builtin), "custom_dir": str(self.custom)}
+        if trust is not None:
+            cfg["trust"] = trust
+        if extra:
+            cfg.update(extra)
+        a.profile = {"tools": ["read", "set_state"], "extensions": {"skills": cfg}}
+        a.ctx = _StubCtx()
+        a.tombstoned_states = {}
+        a._turn_count = 1
+        return a
+
+    def _ext(self, agent):
+        for ext in agent.get_active_extensions():
+            if ext.name == "skills":
+                return ext
+        return None
+
+    def test_enforce_blocks_unapproved_from_catalog(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        self.approve(self.builtin / "alpha.md")  # store exists -> enforce active
+        agent = self._agent(trust="enforce")
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)             # trusted -> listed
+        self.assertNotIn("`beta`", out)           # unapproved -> blocked
+        self.assertIn("Trust notes:", out)
+        self.assertIn("'beta'", out)
+        self.assertIn("blocked", out)
+
+    def test_warn_lists_unapproved_with_advisory_note(self):
+        self.write_skill("alpha")
+        self.approve(self.builtin / "alpha.md")   # store exists, but mode=warn
+        agent = self._agent(trust="warn")
+        # add an unapproved skill after the store exists
+        (self.builtin / "gamma.md").write_text(skill_file("gamma"))
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("`gamma`", out)             # warn -> still listed
+        self.assertIn("not yet reviewed", out)
+
+    def test_off_mode_no_trust_notes(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        agent = self._agent(trust="off")
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("`beta`", out)
+        self.assertNotIn("Trust notes:", out)
+
+    def test_blocked_skill_cannot_be_declared(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        self.approve(self.builtin / "alpha.md")   # enforce active; beta blocked
+        agent = self._agent(trust="enforce")
+        msg = {"id": "ast_1", "role": "assistant", "content": "<skillset>alpha, beta</skillset>"}
+        self._ext(agent).on_assistant_message(msg, agent)
+        span = [b for b in msg.get("blocks", []) if b.get("type") == "skillset"][0]
+        self.assertEqual(span["skill_names"], ["alpha"])  # beta dropped as unknown
+        declared = [e for e in agent.ctx.journal.events if e[0] == "SKILL_DECLARED"][0][1]
+        self.assertIn("beta", declared["invalid"])
+
+    def test_blocked_skill_cannot_be_whitelisted(self):
+        self.write_skill("alpha", body="ALPHA-BODY")
+        self.write_skill("beta", body="BETA-BODY")
+        self.approve(self.builtin / "alpha.md")   # enforce active; beta blocked
+        agent = self._agent(trust="enforce", extra={"whitelist": ["beta"]})
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertNotIn("BETA-BODY", out)
+        self.assertIn("'beta' is not in the skill catalog", out)
+
+    def test_invalid_trust_config_falls_back_to_enforce(self):
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        self.approve(self.builtin / "alpha.md")   # store exists
+        agent = self._agent(trust="nonsense")
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        # invalid -> enforce -> beta (unapproved) blocked
+        self.assertIn("`alpha`", out)
+        self.assertNotIn("`beta`", out)
+
+    def test_default_trust_is_enforce(self):
+        # no explicit trust config; store exists so enforcement is active
+        self.write_skill("alpha")
+        self.write_skill("beta")
+        self.approve(self.builtin / "alpha.md")
+        agent = self._agent()  # trust not set
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertNotIn("`beta`", out)
+
+
+def _scan(builtin, custom):
+    from assets.core.skills import scan_skills
+    return scan_skills(builtin_dir=builtin, custom_dir=custom)
+
+
+if __name__ == "__main__":
+    unittest.main()

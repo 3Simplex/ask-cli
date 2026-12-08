@@ -21,6 +21,18 @@ Caching: get_active_extensions() re-instantiates extensions on every call,
 so instance-level caches would not survive between hooks. The catalog scan
 cache therefore lives on the agent object, keyed on the active state name
 (design §6: catalog is stable within a state; rescan only on transition).
+
+Slice 5 adds the RUNTIME TRUST GATE (design §11): after each scan, catalog
+entries are checked against their trust-domain review stores (skill_review.
+apply_trust_gate). Tampered content (hash differs from an approved record)
+is always blocked; unapproved skills are blocked in "enforce" mode (the
+default — "block by default for unhashed skills") or noted-and-allowed in
+"warn" mode. The gate degrades to advisory while NO review stores exist yet
+(bootstrap), and it fails OPEN with a console note if it ever crashes —
+consistent with the harness's degrade-with-note philosophy. Blocked skills
+vanish from the catalog entirely, so every downstream path (catalog
+rendering, <skillset> validation, whitelist, body injection) treats them as
+unknown names by construction.
 """
 
 import re
@@ -31,6 +43,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from assets.core.blocks import ContentBlock
 from assets.core.registry import ask_extension
+from assets.core.skill_review import DEFAULT_TRUST_MODE, TRUST_MODES, apply_trust_gate
 from assets.core.skills import scan_skills
 from assets.extensions.base import BaseExtension
 
@@ -119,6 +132,14 @@ class SkillsExtension(BaseExtension):
     def declaration_ttl(self) -> int:
         return _declaration_ttl(self.config)
 
+    def _trust_mode(self) -> str:
+        """Coerce the "trust" config entry; invalid values fall back to enforce."""
+        raw = str(self.config.get("trust", DEFAULT_TRUST_MODE)).strip().lower()
+        if raw not in TRUST_MODES:
+            _console_note(f"config 'trust'='{raw}' invalid; using '{DEFAULT_TRUST_MODE}'")
+            return DEFAULT_TRUST_MODE
+        return raw
+
     # --- catalog (cached on the agent, keyed on the active state) ---
 
     def _catalog(self, agent) -> Tuple[Optional[Any], Optional[str]]:
@@ -142,6 +163,23 @@ class SkillsExtension(BaseExtension):
         except Exception as exc:  # degrade with a note, never raise into the loop
             error = str(exc)
             _console_note(f"catalog scan failed: {error}")
+        if result is not None:
+            try:
+                pre_names = {s.name for s in result.skills}
+                kept, gate_notes = apply_trust_gate(
+                    result.skills,
+                    self._trust_mode(),
+                    builtin_dir=Path(builtin) if isinstance(builtin, str) else None,
+                    custom_dir=Path(custom) if isinstance(custom, str) else None,
+                )
+                result.skills = kept
+                result.notes.extend(gate_notes)
+                # High-signal only: console-notify BLOCKED skills (tamper or
+                # unapproved-under-enforce); advisory notes stay catalog-only.
+                for blocked in sorted(pre_names - {s.name for s in kept}):
+                    _console_note(f"'{blocked}' is blocked by the trust gate; see the skills catalog trust notes")
+            except Exception as exc:  # a gate crash must never fail a run: fail OPEN
+                _console_note(f"trust gate failed open (catalog unfiltered): {exc}")
         agent._skills_catalog_cache = {"state": state, "result": result, "error": error}
         return result, error
 
@@ -155,21 +193,27 @@ class SkillsExtension(BaseExtension):
             return ""
         entries = [s for s in result.skills if s.valid]
         notes = list(result.notes)
+        trust_notes = [n for n in notes if n.startswith("[trust]")]
+        scan_notes = [n for n in notes if not n.startswith("[trust]")]
         wl_lines, wl_notes = self._whitelist_section(agent, result)
         if not entries:
             head = "- `skills`: catalog is empty"
-            if notes:
-                head += f"; scan notes: {'; '.join(notes[:5])}"
+            if scan_notes:
+                head += f"; scan notes: {'; '.join(scan_notes[:5])}"
             tail = []
+            if trust_notes:
+                tail.append("  Trust notes: " + "; ".join(trust_notes))
             if wl_notes:
                 tail.append("  Whitelist notes: " + "; ".join(wl_notes[:5]))
-            return "\n".join([head] + tail) if (notes or wl_notes) else ""
+            return "\n".join([head] + tail) if (trust_notes or scan_notes or wl_notes) else ""
 
         lines = ["- `skills` (situational capabilities — NOT callable tools):"]
         for skill in entries:
             description = " ".join(skill.description.split())  # one line per entry
             lines.append(f"  - `{skill.name}` v{skill.version} ({skill.source}): {description}")
             lines.append(f"    Path: {skill.path}")
+        if trust_notes:
+            lines.append("  Trust notes: " + "; ".join(trust_notes))
         lines.append(f"  {_PROTOCOL_LINE}")
         lines.append(
             f"To activate skills for the next turn(s), end your reply with "
@@ -180,8 +224,8 @@ class SkillsExtension(BaseExtension):
         lines.extend(wl_lines)
         if wl_notes:
             lines.append("  Whitelist notes: " + "; ".join(wl_notes[:5]))
-        if notes:
-            lines.append(f"  Scan notes: {'; '.join(notes[:5])}")
+        if scan_notes:
+            lines.append(f"  Scan notes: {'; '.join(scan_notes[:5])}")
         return "\n".join(lines)
 
     def _whitelist_section(self, agent, result) -> Tuple[List[str], List[str]]:
