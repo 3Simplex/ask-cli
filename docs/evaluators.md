@@ -135,6 +135,6 @@ ask -e gold_star_eval "my_session_name" --feedback "The agent missed a step"
 
 | Hook | Purpose |
 | --- | --- |
-| skill_hash | Records a PASS-reviewed skill: hashes its content and writes the review record to its trust-domain store. |
+| skill_hash | Records skill-review outcomes: audits every verdict to a durable log, and on PASS hashes the content and writes the review record to its trust-domain store. |
 | webhook_notify | Sends evaluator results to a Discord webhook as an embed. |
 <!-- END GENERATED -->
