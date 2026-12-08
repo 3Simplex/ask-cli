@@ -20,7 +20,7 @@ different domain).
 import json
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Dict, Optional, Tuple
+from typing import Dict, List, Optional, Tuple
 
 from . import skills
 from .skills import content_hash, parse_frontmatter
@@ -50,29 +50,53 @@ def _content_target(path):
     return p
 
 
+def _builtin_dir_candidates() -> List[Path]:
+    """Built-in skills dirs to consider for trust-domain routing, in order.
+
+    skills._default_builtin_dir() honors ASK_ASSETS_DIR, which points at the
+    packaged store copy even when running from a checkout — so reviewing a
+    working-tree assets/skills/ file through the installed CLI would
+    otherwise misroute its record to the USER store. The checkout's own
+    assets/skills (derived from this module's location) is offered as a
+    second candidate, so the trust domain follows the content's ACTUAL
+    location rather than the wrapper's environment. In the packaged runtime
+    both candidates resolve to the same directory, so this is a no-op there.
+    """
+    dirs: List[Path] = []
+    default = Path(skills._default_builtin_dir()).resolve()
+    dirs.append(default)
+    checkout = (Path(__file__).resolve().parent.parent / "skills").resolve()
+    if checkout not in dirs and checkout.is_dir():
+        dirs.append(checkout)
+    return dirs
+
+
 def resolve_store(skill_path, builtin_dir=None, custom_dir=None) -> Path:
     """Return the reviews.json path for a skill's trust domain (§4 rules 1-6).
 
-    Content under the built-in (developer) skills dir belongs to the
-    DEVELOPER store; everything else — custom skills, overrides, anything
-    from outside the developer dir — belongs to the USER store. Injecting
-    the dirs keeps this hermetic for tests.
+    Content under a built-in (developer) skills dir belongs to the DEVELOPER
+    store; everything else — custom skills, overrides, anything from outside
+    the developer dirs — belongs to the USER store. When builtin_dir is not
+    injected, every plausible built-in dir is considered (see
+    _builtin_dir_candidates) so ASK_ASSETS_DIR shadowing cannot misroute a
+    checkout review. Injecting the dirs keeps tests hermetic.
     """
     path = Path(skill_path).resolve()
-    if builtin_dir is None:
-        builtin_dir = skills._default_builtin_dir()
+    if builtin_dir is not None:
+        bases = [Path(builtin_dir).resolve()]
     else:
-        builtin_dir = Path(builtin_dir)
-    try:
-        path.relative_to(Path(builtin_dir).resolve())
-        base = Path(builtin_dir).resolve()
-    except ValueError:
-        if custom_dir is None:
-            custom_dir = skills.default_custom_dir()
-        else:
-            custom_dir = Path(custom_dir)
-        base = Path(custom_dir).resolve()
-    return base / STORE_FILENAME
+        bases = _builtin_dir_candidates()
+    for base in bases:
+        try:
+            path.relative_to(base)
+            return base / STORE_FILENAME
+        except ValueError:
+            continue
+    if custom_dir is None:
+        custom_dir = skills.default_custom_dir()
+    else:
+        custom_dir = Path(custom_dir)
+    return Path(custom_dir).resolve() / STORE_FILENAME
 
 
 def load_records(store_path) -> Dict[str, dict]:
@@ -172,17 +196,23 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
     if mode == "off":
         return list(entries), []
 
-    b_dir = Path(builtin_dir) if builtin_dir is not None else skills._default_builtin_dir()
-    c_dir = Path(custom_dir) if custom_dir is not None else skills.default_custom_dir()
+    # Pass the ORIGINAL dirs through: None means "resolve per skill via the
+    # candidate routing" (see _builtin_dir_candidates), so ASK_ASSETS_DIR
+    # shadowing cannot misroute a checkout skill to the user store.
+    b_dir = Path(builtin_dir) if builtin_dir is not None else None
+    c_dir = Path(custom_dir) if custom_dir is not None else None
+    # Bootstrap looks at EVERY plausible store location, not just one dir.
+    store_candidates = list(_builtin_dir_candidates() if b_dir is None else [b_dir])
+    store_candidates.append(c_dir if c_dir is not None else skills.default_custom_dir())
     notes: list = []
-    if mode == "enforce" and entries and not ((b_dir / STORE_FILENAME).is_file() or (c_dir / STORE_FILENAME).is_file()):
+    if mode == "enforce" and entries and not any((d / STORE_FILENAME).is_file() for d in store_candidates):
         mode = "warn"
         notes.append("[trust] no review stores found yet; gate is advisory — run `ask -e skill_lint <skill>` to approve skills and enable enforcement")
 
     kept = []
     for skill in entries:
         target = skill.root if getattr(skill, "is_folder", False) else skill.path
-        verdict = trust_verdict(target, skill.name, builtin_dir=b_dir, custom_dir=c_dir)
+        verdict = trust_verdict(target, skill.name, builtin_dir=builtin_dir, custom_dir=custom_dir)
         if verdict == "trusted":
             kept.append(skill)
         elif verdict == "tampered":

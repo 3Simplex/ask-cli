@@ -10,6 +10,7 @@ never touched.
 """
 import asyncio
 import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
@@ -174,6 +175,73 @@ class StoreResolutionTests(ReviewFixture):
             resolve_store(stray, builtin_dir=self.builtin, custom_dir=self.custom),
             self.user_store(),
         )
+
+
+class ShadowRoutingTests(unittest.TestCase):
+    """resolve_store must follow the content's ACTUAL location, not the
+    wrapper's ASK_ASSETS_DIR. The packaged CLI exports ASK_ASSETS_DIR at the
+    nix-store copy, which shadows a working-tree assets/skills; without the
+    candidate routing, reviewing a checkout skill would misroute its record to
+    the user store. These tests pin that routing. resolve_store is pure path
+    arithmetic (it never writes), so asserting on the returned path is safe.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self._orig_env = os.environ.get("ASK_ASSETS_DIR")
+        # The real checkout's built-in skills dir, derived from this file.
+        self.checkout_skills = (Path(__file__).resolve().parent.parent / "assets" / "skills").resolve()
+        self.addCleanup(self._tmp.cleanup)
+
+    def tearDown(self):
+        if self._orig_env is None:
+            os.environ.pop("ASK_ASSETS_DIR", None)
+        else:
+            os.environ["ASK_ASSETS_DIR"] = self._orig_env
+
+    def _set_shadow(self):
+        fake = self.root / "store-assets"
+        (fake / "skills").mkdir(parents=True, exist_ok=True)
+        os.environ["ASK_ASSETS_DIR"] = str(fake)
+        return fake
+
+    def test_checkout_skill_routes_to_checkout_store_under_shadow(self):
+        # Simulate the packaged CLI: ASK_ASSETS_DIR points at a store copy.
+        self._set_shadow()
+        working_tree_skill = self.checkout_skills / "some-skill.md"
+        store = resolve_store(working_tree_skill)
+        # Must land on the CHECKOUT developer store, not the shadowed copy and
+        # not the user store.
+        self.assertEqual(store, (self.checkout_skills / "reviews.json").resolve())
+
+    def test_shadowed_skill_routes_to_shadow_store(self):
+        # The packaged-runtime case: a skill that genuinely lives under the
+        # ASK_ASSETS_DIR copy still routes to that copy's developer store.
+        fake = self._set_shadow()
+        shadowed_skill = fake / "skills" / "shipped.md"
+        store = resolve_store(shadowed_skill)
+        self.assertEqual(store, (fake / "skills" / "reviews.json").resolve())
+
+    def test_custom_skill_still_routes_to_user_store_under_shadow(self):
+        # Shadowing must not hijack genuinely user-originating content.
+        self._set_shadow()
+        custom = self.root / "custom"
+        custom.mkdir()
+        stray = custom / "mine.md"
+        stray.write_text(skill_file("mine"))
+        store = resolve_store(stray, custom_dir=custom)
+        self.assertEqual(store, (custom / "reviews.json").resolve())
+
+    def test_candidates_include_checkout_when_shadowed(self):
+        # With ASK_ASSETS_DIR set, the candidate list must offer BOTH the
+        # shadowed default and the real checkout dir (so routing can match).
+        self._set_shadow()
+        from assets.core.skill_review import _builtin_dir_candidates
+        candidates = _builtin_dir_candidates()
+        self.assertIn(self.checkout_skills, candidates)
+        # The shadowed default comes first; the checkout is the fallback.
+        self.assertEqual(candidates[0], Path(os.environ["ASK_ASSETS_DIR"]).resolve() / "skills")
 
 
 class RecordShapeTests(ReviewFixture):
