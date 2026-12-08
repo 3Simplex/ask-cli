@@ -1,29 +1,79 @@
-"""skill_hash: post-evaluation hook that records a reviewed skill.
+"""skill_hash: post-evaluation hook for skill reviews.
 
 Design: .scratch/skills-design.md §4 (trust-domain separation), §4.1 (record
 shape), §5 (pipeline: evaluator reviews, hook hashes on PASS).
 
-Fires after skill_lint (wired via the evaluator's post_hooks). Post-hooks fire
-REGARDLESS of outcome, so this hook explicitly gates on PASS: only a passing
-verdict is hashed and recorded. The record is written to the store of the
-skill's trust domain — developer content (assets/skills/) goes to the
-developer store, everything else to the user store — and the two stores are
-never mixed. The skill file is never mutated; the verdict is bound to the
-content hash by being recorded together.
+Two responsibilities, both post-review side effects:
+
+  1. AUDIT — every review outcome (PASS or FAIL) is appended to a durable
+     audit log at <data_dir>/skill_reviews/audit.jsonl, mirroring
+     security_watcher's audit trail. This is the persistent "report" of a
+     review; the terminal print is ephemeral. Skill reviews get their own
+     log so they never mix with the security audit.
+  2. RECORD — only a PASS verdict is hashed and written to the skill's
+     trust-domain review store (developer content → developer store,
+     everything else → user store; the two are never mixed).
+
+The skill file is never mutated; the verdict is bound to the content hash by
+being recorded together. Audit logging and recording are both best-effort:
+neither may break evaluation.
 """
+
+import json
+from datetime import datetime
+from pathlib import Path
 
 from assets.core.registry import ask_hook
 from assets.core.skill_review import make_record, resolve_store, write_record
+from assets.core.skills import content_hash
 
 
-@ask_hook(name="skill_hash", description="Records a PASS-reviewed skill: hashes its content and writes the review record to its trust-domain store.")
+def _audit(ctx, skill_path: str, result) -> None:
+    """Append one review outcome (PASS or FAIL) to the durable audit log.
+
+    Best-effort: any failure here is swallowed so a logging problem can never
+    break evaluation. The entry mirrors security_watcher's shape (timestamp +
+    a "Reasoning: … P/F" decision) and additionally records the content hash
+    when the file is hashable, so an audit line can be correlated with a
+    review record. The hash is content-based and independent of the verdict,
+    so it is captured for both outcomes.
+    """
+    try:
+        data_dir = getattr(ctx, "data_dir", None)
+        if data_dir is None:
+            return
+        log_dir = Path(data_dir) / "skill_reviews"
+        log_dir.mkdir(parents=True, exist_ok=True)
+        status = str(getattr(result, "status", "") or "")
+        reasoning = str(getattr(result, "reasoning", "") or "")
+        entry = {
+            "timestamp": datetime.now().isoformat(),
+            "skill": skill_path,
+            "status": status,
+            "decision": f"Reasoning: {reasoning} {'P' if status == 'PASS' else 'F'}",
+        }
+        try:
+            entry["hash"] = content_hash(Path(skill_path))
+        except Exception:
+            pass  # unreadable/missing content: log the verdict without a hash
+        with open(log_dir / "audit.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry) + "\n")
+    except Exception:
+        pass
+
+
+@ask_hook(name="skill_hash", description="Records skill-review outcomes: audits every verdict to a durable log, and on PASS hashes the content and writes the review record to its trust-domain store.")
 async def skill_hash_handler(ctx, eval_name: str, input_data: dict, result):
-    # Gate: only PASS verdicts are recorded (§5). FAIL/other outcomes leave
-    # the stores untouched — nothing to trust.
+    skill_path = str((input_data or {}).get("skill_path", "") or "")
+
+    # 1. AUDIT every outcome (pass and fail) — the durable review report.
+    if skill_path:
+        _audit(ctx, skill_path, result)
+
+    # 2. RECORD: only PASS verdicts produce a trust record (§5). FAIL/other
+    #    outcomes leave the stores untouched — nothing to trust.
     if getattr(result, "status", None) != "PASS":
         return
-
-    skill_path = str((input_data or {}).get("skill_path", "") or "")
     if not skill_path:
         return
 

@@ -446,5 +446,63 @@ class EvaluatorResilienceTests(ReviewFixture):
         self.assertEqual(approved[0][1]["name"], "journaled")
 
 
+class SkillAuditLogTests(ReviewFixture):
+    """The skill_hash hook audits EVERY review outcome (pass and fail) to a
+    durable log, mirroring security_watcher — independent of whether a trust
+    record is written (which is PASS-only). The audit log lives under the
+    ctx's data_dir (skill_reviews/audit.jsonl); trust records live in the
+    per-domain store. Different locations, different concerns."""
+
+    def _read_audit(self, ctx):
+        path = Path(ctx.data_dir) / "skill_reviews" / "audit.jsonl"
+        if not path.is_file():
+            return []
+        return [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
+
+    def test_pass_outcome_is_audited_and_recorded(self):
+        skill = self.write(self.custom, "good")
+        ctx = self.make_ctx()
+        result, _ = self.review(ctx, skill, passed=True)
+        self.assertEqual(result.status, "PASS")
+        entries = self._read_audit(ctx)
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(e["status"], "PASS")
+        self.assertTrue(e["decision"].endswith("P"))
+        self.assertEqual(e["skill"], str(skill))
+        self.assertEqual(e["hash"], content_hash(skill))
+        # and the trust record was written too (PASS path)
+        self.assertIn("good", load_records(self.user_store()))
+
+    def test_fail_outcome_is_audited_but_not_recorded(self):
+        skill = self.write(self.custom, "bad")
+        ctx = self.make_ctx()
+        result, _ = self.review(ctx, skill, passed=False)
+        self.assertEqual(result.status, "FAIL")
+        entries = self._read_audit(ctx)
+        self.assertEqual(len(entries), 1)
+        e = entries[0]
+        self.assertEqual(e["status"], "FAIL")
+        self.assertTrue(e["decision"].endswith("F"))
+        self.assertEqual(e["hash"], content_hash(skill))
+        # FAIL writes NO trust record — but the audit line exists
+        self.assertFalse(self.user_store().exists())
+
+    def test_audit_log_appends_across_reviews(self):
+        ctx = self.make_ctx()
+        self.review(ctx, self.write(self.custom, "a"), passed=True)
+        self.review(ctx, self.write(self.custom, "b"), passed=False)
+        entries = self._read_audit(ctx)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual([e["status"] for e in entries], ["PASS", "FAIL"])
+
+    def test_no_skill_path_no_audit_entry(self):
+        from assets.hooks.skill_hash import skill_hash_handler
+        ctx = self.make_ctx()
+        asyncio.run(skill_hash_handler(ctx, "skill_lint", {}, EvalResult(status="PASS", reasoning="x")))
+        self.assertEqual(self._read_audit(ctx), [])
+        self.assertFalse(self.user_store().exists())
+
+
 if __name__ == "__main__":
     unittest.main()

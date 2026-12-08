@@ -96,10 +96,14 @@ The pipeline rides existing evaluator/hook machinery:
 
 - **`skill_lint`** (`@ask_evaluator`) reviews a skill's *substance* — description
   clarity and safety — treating the content as untrusted data.
-- **`skill_hash`** (`@ask_hook`, wired as a `post_hooks` entry) fires after `skill_lint`;
-  on a `PASS` verdict it hashes the content and writes the review record to the store
-  of the skill's trust domain. The skill file is never mutated — the verdict is bound to
-  the hash by being recorded together.
+- **`skill_hash`** (`@ask_hook`, wired as a `post_hooks` entry) fires after `skill_lint`
+  and does two things:
+  - **Audit** — every outcome (PASS *and* FAIL) is appended to a durable review log,
+    the persistent report of a review (the terminal print is ephemeral). See the audit
+    trail below.
+  - **Record** — only a `PASS` verdict is hashed and written to the store of the skill's
+    trust domain. The skill file is never mutated — the verdict is bound to the hash by
+    being recorded together. A `FAIL` leaves the stores untouched (nothing to trust).
 
 At runtime the **trust gate** checks each catalog entry against its store:
 
@@ -126,11 +130,17 @@ Two protections keep the hash meaningful:
 
 ## Reviewing & validating skills
 
-Review a skill (writes a record on PASS):
+Review a skill (audits the verdict; writes a trust record on PASS):
 
 ```bash
 "$PY" ask.py -e skill_lint /path/to/skill.md
 ```
+
+Every review outcome — pass or fail — is appended to an audit trail at
+`~/.local/share/ask/skill_reviews/audit.jsonl` (timestamp, skill path, status, verdict
+reasoning, and the content hash). This is the durable record of what was reviewed and
+decided; the trust store remains the source of truth for *approved* content only. Skill
+reviews log here, separate from the `security_watcher` audit log.
 
 Validate shipped skills at build time — integrity only, never re-running the LLM review
 (mirrors `generate_docs.py --check`):
