@@ -8,8 +8,13 @@ and silent body projection (§8) are slice 3 — this extension never injects
 bodies; the catalog's paths enable the existing `read` ad-hoc load path.
 
 Declaration lifecycle: the model ends a turn with `<skillset>name, name
-</skillset>`. Each declaration span becomes a block with an integer TTL
-(default 3 turns, configurable via {"declaration_ttl": N}). The shared
+</skillset>`. ONLY a trailing span is a declaration — the span whose
+closing tag is followed by nothing but whitespace (the protocol: "end
+your reply with ..."). Spans anywhere else (prose examples, quoted
+syntax, fenced code) are inert: never split out, never journaled, never
+hidden from the user console. A trailing declaration span becomes a block
+with an integer TTL (default 3 turns, configurable via
+{"declaration_ttl": N}). The shared
 tick_turn_blocks / project_blocks_for_state machinery is already generic
 (it ticks ANY block with an int ttl and silently drops expired non-tool
 blocks), so no changes to blocks.py or ask.py were needed. Expired
@@ -51,6 +56,24 @@ from assets.core.skills import scan_skills
 from assets.extensions.base import BaseExtension
 
 _SPAN_RE = re.compile(r"<skillset>(.*?)</skillset>", re.IGNORECASE | re.DOTALL)
+
+
+def _trailing_span(text: str):
+    """Return the trailing <skillset> match, or None.
+
+    Per the activation protocol ("end your reply with <skillset>..."), a
+    declaration is the span that ENDS the message: it qualifies only when
+    its closing tag is followed by nothing but whitespace. Spans anywhere
+    else — prose examples, quoted syntax, fenced code — are inert.
+    """
+    match = None
+    for m in _SPAN_RE.finditer(text):
+        match = m  # keep the last span in the text
+    if match is None:
+        return None
+    if text[match.end():].strip():
+        return None
+    return match
 _DEFAULT_DECLARATION_TTL = 3
 _ACTIVE_HEADING = "### ACTIVE SKILLS (task tier — loaded for the current declaration; follow these) ###"
 _LOADED_HEADING = "### LOADED SKILLS — FOLLOW THESE ###"
@@ -320,88 +343,87 @@ class SkillsExtension(BaseExtension):
         blocks = msg.get("blocks") if isinstance(msg.get("blocks"), list) else None
 
         if blocks is not None:
-            # Another extension (e.g. scratch) already structured this message:
-            # split skillset spans out of text blocks, only when present.
-            expanded = []
-            changed = False
-            for block in blocks:
+            # Another extension (e.g. scratch) already structured this message.
+            # Only the LAST non-empty text block can carry the trailing
+            # declaration (a declaration ends the reply); spans anywhere else
+            # are inert prose and the message is left untouched.
+            last_text_idx = None
+            for i, block in enumerate(blocks):
                 if (isinstance(block, dict) and block.get("type") == "text"
-                        and _SPAN_RE.search(block.get("content") or "")):
-                    expanded.extend(self._split_spans(block.get("content") or "", agent))
-                    changed = True
-                else:
-                    expanded.append(block)
-            if changed:
-                msg["blocks"] = expanded
+                        and (block.get("content") or "").strip()):
+                    last_text_idx = i
+            if last_text_idx is None:
+                return
+            content = blocks[last_text_idx].get("content") or ""
+            if not _trailing_span(content):
+                return  # inert: no trailing declaration
+            blocks[last_text_idx:last_text_idx + 1] = self._split_spans(content, agent)
+            msg["blocks"] = blocks
             return
 
-        if not raw or not _SPAN_RE.search(raw):
-            return  # inert: no declaration, message untouched
+        if not raw or not _trailing_span(raw):
+            return  # inert: no trailing declaration, message untouched
 
         msg["blocks"] = self._split_spans(raw, agent)
 
     def _split_spans(self, text: str, agent) -> List[Dict[str, Any]]:
-        """Split raw text into text blocks and skillset declaration blocks."""
+        """Split text into prose plus a single trailing declaration block.
+
+        Callers verify _trailing_span(text) first; the raw span is kept as a
+        faithful record for wire replay.
+        """
+        match = _trailing_span(text)
+        if match is None:  # defensive: callers check first
+            return [asdict(ContentBlock(
+                type="text", content=text,
+                origin_state=getattr(agent, "state_name", None),
+            ))]
+
         result, _error = self._catalog(agent)
         catalog_names = {s.name for s in result.skills if s.valid} if result is not None else None
 
-        all_valid: List[str] = []
-        all_invalid: List[str] = []
-        blocks: List[Dict[str, Any]] = []
-        last_idx = 0
-        for match in _SPAN_RE.finditer(text):
-            if match.start() > last_idx:
-                prose = text[last_idx:match.start()]
-                if prose:
-                    blocks.append(asdict(ContentBlock(
-                        type="text", content=prose,
-                        origin_state=getattr(agent, "state_name", None),
-                    )))
-            names = _dedupe(re.split(r"[,\s]+", match.group(1)))
-            if catalog_names is None:
-                # Catalog unavailable: accept names unvalidated rather than
-                # drop everything the model declared.
-                valid, invalid = list(names), []
-            else:
-                valid = [n for n in names if n in catalog_names]
-                invalid = [n for n in names if n not in catalog_names]
-            all_valid.extend(valid)
-            all_invalid.extend(invalid)
+        names = _dedupe(re.split(r"[,\s]+", match.group(1)))
+        if catalog_names is None:
+            # Catalog unavailable: accept names unvalidated rather than
+            # drop everything the model declared.
+            valid, invalid = list(names), []
+        else:
+            valid = [n for n in names if n in catalog_names]
+            invalid = [n for n in names if n not in catalog_names]
 
-            block = asdict(ContentBlock(
-                type="skillset",
-                content=match.group(0),  # raw span: faithful record for wire replay
-                ttl=self.declaration_ttl,
+        blocks: List[Dict[str, Any]] = []
+        prose = text[:match.start()]
+        if prose:
+            blocks.append(asdict(ContentBlock(
+                type="text", content=prose,
                 origin_state=getattr(agent, "state_name", None),
-                extension="skills",
-                visible_to_user=False,
-            ))
-            block["skill_names"] = valid          # harness metadata; projection ignores it
-            block["declared_turn"] = getattr(agent, "_turn_count", 0)
-            blocks.append(block)
-            agent._active_skillset_block = block  # tracked for the CLI display line
-            last_idx = match.end()
-        if last_idx < len(text):
-            tail = text[last_idx:]
-            if tail:
-                blocks.append(asdict(ContentBlock(
-                    type="text", content=tail,
-                    origin_state=getattr(agent, "state_name", None),
-                )))
+            )))
+        block = asdict(ContentBlock(
+            type="skillset",
+            content=match.group(0),  # raw span: faithful record for wire replay
+            ttl=self.declaration_ttl,
+            origin_state=getattr(agent, "state_name", None),
+            extension="skills",
+            visible_to_user=False,
+        ))
+        block["skill_names"] = valid          # harness metadata; projection ignores it
+        block["declared_turn"] = getattr(agent, "_turn_count", 0)
+        blocks.append(block)
+        agent._active_skillset_block = block  # tracked for the CLI display line
 
         ctx = getattr(agent, "ctx", None)
         journal = getattr(ctx, "journal", None)
         if journal:
             journal.record("SKILL_DECLARED", {
-                "names": all_valid,
-                "invalid": all_invalid,
+                "names": valid,
+                "invalid": invalid,
                 "turn": getattr(agent, "_turn_count", 0),
                 "state": getattr(agent, "state_name", None),
             })
-        if all_invalid:
+        if invalid:
             _console_note(
                 "declared name(s) "
-                f"{sorted(set(all_invalid))} are not in the skill catalog "
+                f"{sorted(set(invalid))} are not in the skill catalog "
                 "and were dropped from the active set"
             )
         return blocks
@@ -409,7 +431,12 @@ class SkillsExtension(BaseExtension):
     # --- console display ---
 
     def format_display(self, text, msg, agent):
-        cleaned = _SPAN_RE.sub("", text or "")  # raw tags never reach the user console
+        text = text or ""
+        # Only the trailing declaration span is hidden from the console (the
+        # active-set line below replaces it); spans mid-prose are the agent
+        # explaining the syntax and stay visible.
+        match = _trailing_span(text)
+        cleaned = (text[:match.start()] + text[match.end():]).rstrip() if match else text
         block = getattr(agent, "_active_skillset_block", None)
         if isinstance(block, dict) and not block.get("expired"):
             # Backstop against gc-frozen blocks (a gc'd declaring message stops

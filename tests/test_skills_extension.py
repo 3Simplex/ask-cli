@@ -185,22 +185,55 @@ class DeclarationParsingTests(FixtureMixin):
     def _skillset_blocks(self, msg):
         return [b for b in msg.get("blocks", []) if b.get("type") == "skillset"]
 
-    def test_single_and_multiple_names(self):
+    def test_trailing_span_declares_multiple_names(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
         (self.builtin / "beta.md").write_text(_skill_file("beta"))
         (self.builtin / "gamma.md").write_text(_skill_file("gamma"))
         agent = self.make_agent()
-        msg = self._declare(agent, "Plan ready\n<skillset>alpha</skillset> and <skillset>beta, gamma</skillset>")
+        msg = self._declare(agent, "Plan ready\n<skillset>alpha, beta, gamma</skillset>")
         spans = self._skillset_blocks(msg)
-        self.assertEqual(len(spans), 2)
-        self.assertEqual(spans[0]["skill_names"], ["alpha"])
-        self.assertEqual(spans[1]["skill_names"], ["beta", "gamma"])
-        # prose preserved as text blocks around the spans
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0]["skill_names"], ["alpha", "beta", "gamma"])
+        # prose preserved as a text block before the span
         texts = [b["content"] for b in msg["blocks"] if b.get("type") == "text"]
         self.assertTrue(any("Plan ready" in t for t in texts))
-        self.assertTrue(any(" and " in t for t in texts))
-        # tracked active set = the latest declaration
-        self.assertEqual(agent._active_skillset_block["skill_names"], ["beta", "gamma"])
+        # tracked active set = the declaration
+        self.assertEqual(agent._active_skillset_block["skill_names"], ["alpha", "beta", "gamma"])
+
+    def test_mid_prose_spans_are_inert(self):
+        # A span followed by more prose is the agent EXPLAINING the syntax,
+        # not declaring: the message must be left untouched (no blocks, no
+        # journal event) and the span must stay fully intact.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = _make_agent(state_name="s1", profile_ext={"skills": dict(self.config)})
+        msg = self._declare(agent, "I would write <skillset>alpha</skillset> here to declare.")
+        self.assertNotIn("blocks", msg)
+        self.assertEqual(agent.ctx.journal.events, [])
+
+    def test_mid_prose_span_before_trailing_prose_is_inert(self):
+        # Two spans, neither trailing: both inert.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = _make_agent(state_name="s1", profile_ext={"skills": dict(self.config)})
+        msg = self._declare(agent, "<skillset>alpha</skillset> and <skillset>beta</skillset> done")
+        self.assertNotIn("blocks", msg)
+        self.assertEqual(agent.ctx.journal.events, [])
+
+    def test_trailing_span_with_trailing_whitespace_still_declares(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = _make_agent(state_name="s1", profile_ext={"skills": dict(self.config)})
+        msg = self._declare(agent, "<skillset>alpha</skillset>\n\n")
+        spans = self._skillset_blocks(msg)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0]["skill_names"], ["alpha"])
+
+    def test_fenced_example_at_end_is_inert(self):
+        # An example inside a code fence is not a declaration: the fence
+        # closer follows the closing tag, so the span is not trailing.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = _make_agent(state_name="s1", profile_ext={"skills": dict(self.config)})
+        msg = self._declare(agent, "Syntax:\n```html\n<skillset>name, name</skillset>\n```")
+        self.assertNotIn("blocks", msg)
+        self.assertEqual(agent.ctx.journal.events, [])
 
     def test_names_deduped_and_split_on_commas_and_whitespace(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
@@ -317,21 +350,34 @@ class DeclarationTtlTests(FixtureMixin):
 
 
 class FormatDisplayTests(FixtureMixin):
-    def test_tags_stripped_and_active_set_shown(self):
+    def test_trailing_declaration_stripped_and_active_set_shown(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
         (self.builtin / "beta.md").write_text(_skill_file("beta"))
         agent = self.make_agent()
         ext = _skills_ext(agent)
-        msg = {"id": "ast_1", "role": "assistant", "content": "Prose <skillset>alpha, beta</skillset> tail"}
+        msg = {"id": "ast_1", "role": "assistant", "content": "Prose <skillset>alpha, beta</skillset>"}
         for e in agent.get_active_extensions():
             e.on_assistant_message(msg, agent)
         display = ext.format_display(msg["content"], msg, agent)
         self.assertNotIn("<skillset>", display)
         self.assertNotIn("</skillset>", display)
         self.assertIn("Prose", display)
-        self.assertIn("tail", display)
         self.assertIn("active skillset", display)
         self.assertIn("alpha, beta", display)
+
+    def test_mid_prose_span_stays_visible_in_display(self):
+        # A span the agent used to explain the syntax must remain visible;
+        # it was never a declaration, so no active-set line either.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        ext = _skills_ext(agent)
+        msg = {"id": "ast_1", "role": "assistant", "content": "Prose <skillset>alpha, beta</skillset> tail"}
+        for e in agent.get_active_extensions():
+            e.on_assistant_message(msg, agent)
+        display = ext.format_display(msg["content"], msg, agent)
+        self.assertIn("<skillset>alpha, beta</skillset>", display)
+        self.assertIn("tail", display)
+        self.assertNotIn("active skillset", display)
 
     def test_active_set_line_disappears_when_declaration_expires(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
@@ -351,7 +397,7 @@ class FormatDisplayTests(FixtureMixin):
     def test_coexists_with_scratch(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
         agent = self.make_agent()
-        msg = {"id": "ast_1", "role": "assistant", "content": "<scratch>hidden</scratch>Prose <skillset>alpha</skillset> tail"}
+        msg = {"id": "ast_1", "role": "assistant", "content": "<scratch>hidden</scratch>Prose <skillset>alpha</skillset>"}
         for e in agent.get_active_extensions():
             e.on_assistant_message(msg, agent)
         # both extensions structured the message; skillset span split out of the text block
