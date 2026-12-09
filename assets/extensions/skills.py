@@ -246,10 +246,16 @@ class SkillsExtension(BaseExtension):
             lines.append("  Trust notes: " + "; ".join(trust_notes))
         lines.append(f"  {_PROTOCOL_LINE}")
         lines.append(
-            f"To activate skills for the next turn(s), end your reply with "
+            f"To activate skills, end your reply with "
             f"`<skillset>name, name</skillset>` — comma-separated names from the "
-            f"catalog above. Declarations expire after {self.declaration_ttl} turns; "
-            f"re-declare each turn you need them."
+            f"catalog above. A declaration prepares the named skills for the "
+            f"next turn: their instructions load with that turn. The "
+            f"declaration itself stays visible for {self.declaration_ttl} "
+            f"turns, but it grants the skills only for the turn immediately "
+            f"after it. Nothing carries a skill forward: if a skill is needed "
+            f"on a later turn, declare it again on each turn. Skill "
+            f"instructions are never active from memory alone — if you are "
+            f"not sure a skill is declared, declare it again or ask."
         )
         lines.extend(wl_lines)
         if wl_notes:
