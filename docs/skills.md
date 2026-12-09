@@ -65,17 +65,29 @@ bundled skill and the built-in `version` is newer, a staleness note is emitted.
 
 The **skills extension** (`@ask_extension(name="skills")`) scans both directories,
 validates structure, and injects a **catalog** (name + description + path per skill)
-into the system prompt. The catalog refreshes only on a state change, so it is
-cache-stable within a state.
+into the system prompt. The catalog is re-scanned every turn, so mid-session
+installs, approvals, and removals surface on the next turn; the cache only keeps
+the rendered output byte-stable when content is unchanged (prompt-prefix caching).
 
-Two ways a skill becomes active:
+Two paths an agent may take toward a skill — only one of them activates:
 
-1. **`<skillset>` declaration** — end a turn with `<skillset>name, name</skillset>` to
-   declare the skills needed for the *next* turn. The declaration is parsed, validated
-   against the catalog, and journaled (`SKILL_DECLARED`). It carries a turn-based TTL
-   (default 3, configurable) so a stale declaration cannot pattern-lock the agent.
-2. **Ad-hoc `read`** — the catalog lists each skill's path; the agent can `read` a body
-   mid-turn without a declaration. No new tool is involved.
+1. **`<skillset>` declaration** — END a reply with `<skillset>name, name</skillset>` to
+   declare the skills needed for the *next* turn. Only a trailing span counts: a span
+   whose closing tag is followed by nothing but whitespace. Spans mid-prose (an agent
+   explaining the syntax), in quotes, or in code fences are inert — not parsed, not
+   journaled, left intact. The declaration is parsed, validated against the catalog,
+   and journaled (`SKILL_DECLARED`). It prepares the named skills for the next turn and
+   grants them only for that turn: the declaration tag itself stays visible for a
+   turn-based TTL (default 3, configurable) so a stale tag cannot pattern-lock the
+   agent, but nothing carries a skill forward — if a skill is needed on a later turn,
+   declare it again on each turn.
+2. **Direct `read` is NOT activation** — reading any file, skill or not, is data
+   ingestion and is always allowed (authoring, reviewing, debugging untrusted skills
+   included). It confers no trust status and never activates a skill. Only a
+   `<skillset>` declaration carries a trust verdict and loads instructions; do not
+   treat a read SKILL.md as vetted or active content. (The catalog currently lists
+   each skill's path; path-free catalog rendering is pending — see
+   `.scratch/ask-harness-proposals.md`.)
 
 A **whitelist** tier (`"whitelist": ["name", …]` in the extension config, on the agent
 or a state) injects full skill bodies into the system prompt up front. A state-level
