@@ -280,7 +280,7 @@ class DeclarationParsingTests(FixtureMixin):
         self.assertEqual(len(events), 1)
         ext = _skills_ext(agent)
         display = ext.format_display(msg["content"], msg, agent)
-        self.assertNotIn("active skillset", display)
+        self.assertNotIn("activate skillset", display)
 
 
 class DeclarationTtlTests(FixtureMixin):
@@ -362,7 +362,7 @@ class FormatDisplayTests(FixtureMixin):
         self.assertNotIn("<skillset>", display)
         self.assertNotIn("</skillset>", display)
         self.assertIn("Prose", display)
-        self.assertIn("active skillset", display)
+        self.assertIn("activate skillset", display)
         self.assertIn("alpha, beta", display)
 
     def test_mid_prose_span_stays_visible_in_display(self):
@@ -377,7 +377,7 @@ class FormatDisplayTests(FixtureMixin):
         display = ext.format_display(msg["content"], msg, agent)
         self.assertIn("<skillset>alpha, beta</skillset>", display)
         self.assertIn("tail", display)
-        self.assertNotIn("active skillset", display)
+        self.assertNotIn("activate skillset", display)
 
     def test_active_set_line_disappears_when_declaration_expires(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
@@ -387,11 +387,11 @@ class FormatDisplayTests(FixtureMixin):
         for e in agent.get_active_extensions():
             e.on_assistant_message(msg, agent)
         before = ext.format_display(msg["content"], msg, agent)
-        self.assertIn("active skillset", before)
+        self.assertIn("activate skillset", before)
         for _ in range(3):
             tick_turn_blocks([msg], "s1")
         after = ext.format_display(msg["content"], msg, agent)
-        self.assertNotIn("active skillset", after)
+        self.assertNotIn("activate skillset", after)
         self.assertNotIn("<skillset>", after)
 
     def test_coexists_with_scratch(self):
@@ -409,7 +409,7 @@ class FormatDisplayTests(FixtureMixin):
             display = e.format_display(display, msg, agent)
         self.assertNotIn("<scratch>", display)
         self.assertNotIn("<skillset>", display)
-        self.assertIn("active skillset: alpha", display)
+        self.assertIn("activate skillset: alpha", display)
 
 
 class InertnessTests(FixtureMixin):
@@ -444,6 +444,82 @@ class InertnessTests(FixtureMixin):
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_spinner_suffix_lists_active_skillset(self):
+        from assets.extensions.skills import _skillset_spinner_suffix
+        msgs = [{
+            "role": "assistant", "content": "", "gc": False,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>a, b</skillset>",
+                "expired": False, "skill_names": ["a", "b"],
+            }],
+        }]
+        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[a, b]")
+
+    def test_spinner_suffix_empty_when_no_declaration(self):
+        from assets.extensions.skills import _skillset_spinner_suffix
+        self.assertEqual(_skillset_spinner_suffix([]), "")
+        self.assertEqual(_skillset_spinner_suffix(None), "")
+        self.assertEqual(
+            _skillset_spinner_suffix([{"role": "user", "content": "hi"}]), ""
+        )
+
+    def test_spinner_suffix_ignores_expired_and_gc_declarations(self):
+        from assets.extensions.skills import _skillset_spinner_suffix
+        live = {
+            "role": "assistant", "content": "", "gc": False,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>old</skillset>",
+                "expired": True, "skill_names": ["old"],
+            }],
+        }
+        gced = {
+            "role": "assistant", "content": "", "gc": True,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>gone</skillset>",
+                "expired": False, "skill_names": ["gone"],
+            }],
+        }
+        latest = {
+            "role": "assistant", "content": "", "gc": False,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>new</skillset>",
+                "expired": False, "skill_names": ["new"],
+            }],
+        }
+        self.assertEqual(_skillset_spinner_suffix([live]), "")
+        self.assertEqual(_skillset_spinner_suffix([gced]), "")
+        # A gc'd declaration followed by a live one: the gc'd message is
+        # skipped and the live declaration wins.
+        self.assertEqual(_skillset_spinner_suffix([gced, latest]), " | Skillset \\[new]")
+        # Latest declaration wins over older live ones (reverse scan).
+        older = {
+            "role": "assistant", "content": "", "gc": False,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>older</skillset>",
+                "expired": False, "skill_names": ["older"],
+            }],
+        }
+        self.assertEqual(
+            _skillset_spinner_suffix([older, latest]), " | Skillset \\[new]"
+        )
+
+    def test_spinner_suffix_survives_rich_markup_rendering(self):
+        # Regression: rich treats "[hf-cli, ...]" as a style tag (lowercase
+        # start), swallowing the list from the spinner. The suffix must be
+        # escaped so the rendered text keeps its brackets.
+        from rich.markup import render
+        from assets.extensions.skills import _skillset_spinner_suffix
+        msgs = [{
+            "role": "assistant", "content": "", "gc": False,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>hf-cli</skillset>",
+                "expired": False, "skill_names": ["hf-cli"],
+            }],
+        }]
+        spinner = f"Thinking [STATE]...{_skillset_spinner_suffix(msgs)}"
+        rendered = render(spinner).plain
+        self.assertEqual(rendered, "Thinking [STATE]... | Skillset [hf-cli]")
+
     def test_extension_registered(self):
         self.assertIn("skills", EXTENSION_REGISTRY)
 
@@ -455,3 +531,72 @@ class RegistrationTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class StrayTagRegressionTests(FixtureMixin):
+    """Regression: a <skillset> mention in prose must not pair with a
+    distant </skillset> and capture intervening text as skill names."""
+
+    def _declare(self, agent, content):
+        msg = {"id": "ast_1", "role": "assistant", "content": content}
+        for ext in agent.get_active_extensions():
+            ext.on_assistant_message(msg, agent)
+        return msg
+
+    def _skillset_blocks(self, msg):
+        return [b for b in msg.get("blocks", []) if b.get("type") == "skillset"]
+
+    def test_stray_open_tag_in_prose_does_not_swallow_prose(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        content = (
+            "To activate skills, end your reply with `<skillset>` followed by names.\n"
+            "Here is my analysis of the situation with all this prose.\n"
+            "The parser should only see the real declaration at the end.\n"
+            "<skillset>alpha</skillset>"
+        )
+        msg = self._declare(agent, content)
+        spans = self._skillset_blocks(msg)
+        self.assertEqual(len(spans), 1)
+        # Only 'alpha' should be declared — NOT the prose words
+        self.assertEqual(spans[0]["skill_names"], ["alpha"])
+        # Prose is preserved intact as a text block
+        texts = [b["content"] for b in msg["blocks"] if b.get("type") == "text"]
+        self.assertTrue(any("To activate skills" in t for t in texts))
+        self.assertTrue(any("Here is my analysis" in t for t in texts))
+
+    def test_stray_open_tag_without_close_is_inert(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = _make_agent(state_name="s1", profile_ext={"skills": dict(self.config)})
+        msg = self._declare(agent, "Use `<skillset>` to declare skills. No close tag.")
+        self.assertNotIn("blocks", msg)
+        self.assertEqual(agent.ctx.journal.events, [])
+
+    def test_only_last_open_tag_matters_when_multiple_exist(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        content = (
+            "The syntax is <skillset>name</skillset>.\n"
+            "Also see the docs about <skillset>tags.\n"
+            "Now declaring for real:\n"
+            "<skillset>alpha</skillset>"
+        )
+        msg = self._declare(agent, content)
+        spans = self._skillset_blocks(msg)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0]["skill_names"], ["alpha"])
+
+    def test_bold_wrapped_open_tag_does_not_break_parsing(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent()
+        content = (
+            "I'll declare **<skillset>** at the end.\n"
+            "Some prose in between that should not become names.\n"
+            "\n"
+            "<skillset>alpha, beta</skillset>"
+        )
+        msg = self._declare(agent, content)
+        spans = self._skillset_blocks(msg)
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(sorted(spans[0]["skill_names"]), ["alpha", "beta"])

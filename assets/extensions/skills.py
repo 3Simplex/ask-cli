@@ -55,25 +55,60 @@ from assets.core.skill_review import DEFAULT_TRUST_MODE, TRUST_MODES, apply_trus
 from assets.core.skills import scan_skills
 from assets.extensions.base import BaseExtension
 
-_SPAN_RE = re.compile(r"<skillset>(.*?)</skillset>", re.IGNORECASE | re.DOTALL)
+_OPEN_TAG = "<skillset>"
+_CLOSE_TAG = "</skillset>"
+
+
+class _TrailingSpanMatch:
+    """Duck-type replacement for re.Match returned by _trailing_span."""
+    __slots__ = ("_start", "_end", "_text", "_content")
+
+    def __init__(self, start: int, end: int, text: str, content: str):
+        self._start = start
+        self._end = end
+        self._text = text
+        self._content = content
+
+    def start(self):
+        return self._start
+
+    def end(self):
+        return self._end
+
+    def group(self, n):
+        if n == 0:
+            return self._text
+        if n == 1:
+            return self._content
+        return None
+
+    def __bool__(self):
+        return True
 
 
 def _trailing_span(text: str):
-    """Return the trailing <skillset> match, or None.
+    """Return the trailing <skillset> span, or None.
 
-    Per the activation protocol ("end your reply with <skillset>..."), a
-    declaration is the span that ENDS the message: it qualifies only when
-    its closing tag is followed by nothing but whitespace. Spans anywhere
-    else — prose examples, quoted syntax, fenced code — are inert.
+    Finds the LAST <skillset> opening tag in the text (case-insensitive),
+    then the first </skillset> after it. Qualifies as a declaration only
+    when the closing tag is followed by nothing but whitespace. This
+    avoids the previous finditer approach where a stray <skillset> in
+    prose would pair with a distant </skillset>, swallowing all
+    intervening text as skill names.
     """
-    match = None
-    for m in _SPAN_RE.finditer(text):
-        match = m  # keep the last span in the text
-    if match is None:
+    lower = text.lower()
+    last_open = lower.rfind(_OPEN_TAG)
+    if last_open == -1:
         return None
-    if text[match.end():].strip():
+    close = lower.find(_CLOSE_TAG, last_open)
+    if close == -1:
         return None
-    return match
+    end = close + len(_CLOSE_TAG)
+    if text[end:].strip():
+        return None
+    content_start = last_open + len(_OPEN_TAG)
+    content = text[content_start:close]
+    return _TrailingSpanMatch(last_open, end, text[last_open:end], content)
 _DEFAULT_DECLARATION_TTL = 3
 _ACTIVE_HEADING = "### ACTIVE SKILLS (task tier — loaded for the current declaration; follow these) ###"
 _LOADED_HEADING = "### LOADED SKILLS — FOLLOW THESE ###"
@@ -143,6 +178,25 @@ def _console_note(message: str) -> None:
         Console().print(f"[yellow]skills:[/yellow] {message}")
     except Exception:
         pass
+
+
+def _skillset_spinner_suffix(internal_msgs) -> str:
+    """Console spinner suffix for the skills currently loaded this turn.
+
+    Returns e.g. " | Skillset [hf-cli, nixos-clayton]" when a skillset is
+    active, or "" when nothing is loaded (no empty brackets). Derived from
+    the history blocks on every call — never from an instance attribute —
+    because extensions are re-instantiated on every get_active_extensions
+    call (module docstring: any cache lives on the agent object).
+    """
+    names = _dedupe(SkillsExtension._latest_declaration_names(internal_msgs or []))
+    if not names:
+        return ""
+    # The spinner text is a rich renderable: escape the brackets, or rich
+    # swallows "[hf-cli, nixos-clayton]" as a markup style tag (lowercase
+    # names match the tag pattern) and the list vanishes from the console.
+    from rich.markup import escape
+    return escape(" | Skillset [" + ", ".join(names) + "]")
 
 
 @ask_extension(
@@ -446,7 +500,7 @@ class SkillsExtension(BaseExtension):
             if getattr(agent, "_turn_count", 0) - declared_turn <= self.declaration_ttl:
                 names = block.get("skill_names") or []
                 if names:
-                    cleaned = cleaned.rstrip() + f"\n\n*▸ active skillset: {', '.join(names)}*"
+                    cleaned = cleaned.rstrip() + f"\n\n*▸ activate skillset: {', '.join(names)}*"
         return cleaned
 
     # --- task-tier body injection (sync_history hook) ---
