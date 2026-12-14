@@ -3,9 +3,9 @@
 Design: .scratch/skills-design.md — §6 (catalog & discovery), §7 (activation
 loop), §9 (declaration TTL). Slice 2 covers catalog injection, declaration
 parsing/validation/journaling, declaration TTL via the shared block
-machinery, and console display. Skill BODY auto-injection, tier placement,
-and silent body projection (§8) are slice 3 — this extension never injects
-bodies; the catalog's paths enable the existing `read` ad-hoc load path.
+machinery, and console display. Skill BODY injection happens on a <skillset>
+declaration (task tier, sync_history). The "whitelist" config is an allow-list
+filter over the catalog — it never injects bodies up front.
 
 Declaration lifecycle: the model ends a turn with `<skillset>name, name
 </skillset>`. ONLY a trailing span is a declaration — the span whose
@@ -51,8 +51,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from assets.core.blocks import ContentBlock
 from assets.core.registry import ask_extension
-from assets.core.skill_review import DEFAULT_TRUST_MODE, TRUST_MODES, apply_trust_gate
-from assets.core.skills import scan_skills
+from assets.core.skill_review import DEFAULT_TRUST_MODE, TRUST_MODES, apply_trust_gate, trust_verdict
+from assets.core.skills import ScanResult, scan_skills
 from assets.extensions.base import BaseExtension
 
 _OPEN_TAG = "<skillset>"
@@ -111,12 +111,13 @@ def _trailing_span(text: str):
     return _TrailingSpanMatch(last_open, end, text[last_open:end], content)
 _DEFAULT_DECLARATION_TTL = 3
 _ACTIVE_HEADING = "### ACTIVE SKILLS (task tier — loaded for the current declaration; follow these) ###"
-_LOADED_HEADING = "### LOADED SKILLS — FOLLOW THESE ###"
 
 _PROTOCOL_LINE = (
     "A skill's instructions are not active until loaded. If a task matches a "
     "skill's description, load it first, then follow it."
 )
+_WHITELIST_MODES = ("hide", "visible")
+_DEFAULT_WHITELIST_MODE = "hide"
 
 
 def _declaration_ttl(config: dict) -> int:
@@ -281,6 +282,13 @@ class SkillsExtension(BaseExtension):
                     _console_note(f"'{blocked}' is blocked by the trust gate; see the skills catalog trust notes")
             except Exception as exc:  # a gate crash must never fail a run: fail OPEN
                 _console_note(f"trust gate failed open (catalog unfiltered): {exc}")
+        if result is not None:
+            wl_result, wl_declarable, wl_notes = self._apply_whitelist(result)
+            if wl_result is not None:
+                result = wl_result
+            agent._skills_declarable_names = wl_declarable
+            if wl_notes:
+                result.notes.extend(wl_notes)
 
         fp = self._result_fingerprint(result) if result is not None else None
         cache = getattr(agent, "_skills_catalog_cache", None)
@@ -301,8 +309,8 @@ class SkillsExtension(BaseExtension):
         entries = [s for s in result.skills if s.valid]
         notes = list(result.notes)
         trust_notes = [n for n in notes if n.startswith("[trust]")]
-        scan_notes = [n for n in notes if not n.startswith("[trust]")]
-        wl_lines, wl_notes = self._whitelist_section(agent, result)
+        whitelist_notes = [n for n in notes if n.startswith("[whitelist]")]
+        scan_notes = [n for n in notes if not n.startswith("[trust]") and not n.startswith("[whitelist]")]
         if not entries:
             head = "- `skills`: catalog is empty"
             if scan_notes:
@@ -310,15 +318,14 @@ class SkillsExtension(BaseExtension):
             tail = []
             if trust_notes:
                 tail.append("  Trust notes: " + "; ".join(trust_notes))
-            if wl_notes:
-                tail.append("  Whitelist notes: " + "; ".join(wl_notes[:5]))
-            return "\n".join([head] + tail) if (trust_notes or scan_notes or wl_notes) else ""
+            if whitelist_notes:
+                tail.append("  Whitelist notes: " + "; ".join(whitelist_notes[:5]))
+            return "\n".join([head] + tail) if (trust_notes or scan_notes or whitelist_notes) else ""
 
         lines = ["- `skills` (situational capabilities — NOT callable tools):"]
         for skill in entries:
             description = " ".join(skill.description.split())  # one line per entry
             lines.append(f"  - `{skill.name}` v{skill.version} ({skill.source}): {description}")
-            lines.append(f"    Path: {skill.path}")
         if trust_notes:
             lines.append("  Trust notes: " + "; ".join(trust_notes))
         lines.append(f"  {_PROTOCOL_LINE}")
@@ -334,55 +341,75 @@ class SkillsExtension(BaseExtension):
             f"instructions are never active from memory alone — if you are "
             f"not sure a skill is declared, declare it again or ask."
         )
-        lines.extend(wl_lines)
-        if wl_notes:
-            lines.append("  Whitelist notes: " + "; ".join(wl_notes[:5]))
+        if whitelist_notes:
+            lines.append("  Whitelist notes: " + "; ".join(whitelist_notes[:5]))
         if scan_notes:
             lines.append(f"  Scan notes: {'; '.join(scan_notes[:5])}")
         return "\n".join(lines)
 
-    def _whitelist_section(self, agent, result) -> Tuple[List[str], List[str]]:
-        """Render whitelisted skill bodies (agent/state tier). Returns (lines, notes).
+    def _whitelist_mode(self) -> str:
+        raw = str(self.config.get("whitelist_mode", _DEFAULT_WHITELIST_MODE)).strip().lower()
+        if raw not in _WHITELIST_MODES:
+            _console_note(f"config 'whitelist_mode'='{raw}' invalid; using '{_DEFAULT_WHITELIST_MODE}'")
+            return _DEFAULT_WHITELIST_MODE
+        return raw
 
-        Config key "whitelist": list of skill names; agent->state config merge
-        makes a state list REPLACE the agent list (same replacement semantics
-        as allowed_tools). Full bodies render under a clear heading; only the
-        SKILL.md/<name>.md body is injected — references/ files are NEVER
-        included (progressive disclosure level 3: read on demand). Unknown,
-        invalid, or unreadable names degrade to compact notes, never a crash.
+    def _apply_whitelist(self, result) -> Tuple[Optional[Any], Optional[set], List[str]]:
+        """Narrow the catalog to a whitelist. Returns (filtered|None, declarable|None, notes).
+
+        Entries are skill names or directory paths (catalog skills under the
+        dir are matched at any depth). Absent/empty → no filtering. Unknown
+        names noted and skipped. "hide" drops the rest entirely; "visible"
+        keeps them in the catalog but NOT declarable.
+        Trust-gate filtering runs BEFORE this.
         """
         raw = self.config.get("whitelist")
         if raw is None:
-            return [], []
-        if not isinstance(raw, list) or not all(isinstance(n, str) and n.strip() for n in raw):
-            _console_note("config 'whitelist' must be a list of skill names; ignoring")
-            return [], []
-        names = _dedupe([n.strip() for n in raw])
-        if not names:
-            return [], []
-        catalog = {s.name: s for s in (result.skills if result is not None else [])}
-        lines = [
-            "",
-            _LOADED_HEADING,
-            "(whitelist tier — full bodies injected; references are NOT included — "
-            "read them on demand if a task needs them)",
-        ]
+            return None, None, []
+        if not isinstance(raw, list) or not all(isinstance(e, str) and e.strip() for e in raw):
+            _console_note("config 'whitelist' must be a list of names/paths; ignoring")
+            return None, None, []
+        mode = self._whitelist_mode()
+        allow: set = set()
         notes: List[str] = []
-        for name in names:
-            entry = catalog.get(name)
-            if entry is None:
-                notes.append(f"'{name}' is not in the skill catalog (skipped)")
-                continue
-            body, err = _load_body(entry, agent)
-            if err:
-                notes.append(f"'{name}' body unreadable: {err} (skipped)")
-                continue
-            if not body.strip():
-                notes.append(f"'{name}' has an empty body (skipped)")
-                continue
-            lines.append(f"#### {name}")
-            lines.append(body.strip())
-        return lines, notes
+        for entry in _dedupe([e.strip() for e in raw]):
+            if not self._expand_whitelist_entry(entry, result.skills, allow):
+                notes.append(f"[whitelist] '{entry}' matched no skills (skipped)")
+        if not allow:
+            return None, None, notes
+        if mode == "visible":
+            vis = sorted(s.name for s in result.skills if s.name not in allow)
+            notes.append("[whitelist] " + ", ".join(vis) + " shown but not declarable")
+            return None, allow, notes
+        kept = [s for s in result.skills if s.name in allow]
+        return ScanResult(skills=kept, notes=list(result.notes)), None, notes
+
+    def _expand_whitelist_entry(self, entry: str, catalog_skills, allow: set) -> bool:
+        """Add catalog skills under `entry` (dir/file) or matching `entry` (bare name).
+
+        Returns False when the entry matched nothing (bare name with no catalog
+        entry of that name) so the caller can note it instead of silently
+        letting an empty allow-set through.
+        """
+        p = Path(entry).expanduser().resolve()
+        if p.is_dir():
+            matched = False
+            for s in catalog_skills:
+                if s.path and Path(s.path).resolve().is_relative_to(p):
+                    allow.add(s.name)
+                    matched = True
+            return matched
+        if p.is_file():
+            for s in catalog_skills:
+                if s.path and Path(s.path).resolve() == p.resolve():
+                    allow.add(s.name)
+                    return True
+            return False
+        catalog_names = {s.name for s in catalog_skills}
+        if entry in catalog_names:
+            allow.add(entry)
+            return True
+        return False
 
     # --- declaration handling ---
 
@@ -435,15 +462,17 @@ class SkillsExtension(BaseExtension):
 
         result, _error = self._catalog(agent)
         catalog_names = {s.name for s in result.skills if s.valid} if result is not None else None
+        declarable = getattr(agent, "_skills_declarable_names", None)
+        check_set = declarable if declarable is not None else catalog_names
 
         names = _dedupe(re.split(r"[,\s]+", match.group(1)))
-        if catalog_names is None:
+        if check_set is None:
             # Catalog unavailable: accept names unvalidated rather than
             # drop everything the model declared.
             valid, invalid = list(names), []
         else:
-            valid = [n for n in names if n in catalog_names]
-            invalid = [n for n in names if n not in catalog_names]
+            valid = [n for n in names if n in check_set]
+            invalid = [n for n in names if n not in check_set]
 
         blocks: List[Dict[str, Any]] = []
         prose = text[:match.start()]
@@ -481,6 +510,55 @@ class SkillsExtension(BaseExtension):
                 "and were dropped from the active set"
             )
         return blocks
+
+    async def on_assistant_message_async(self, msg, agent):
+        """Async post-processor: triggered review for declared untrusted skills.
+
+        Promote-only: runs skill_lint (skill_hash records PASS) for each
+        declared name that is catalog-visible but not yet trusted. Never
+        drops the current declaration — advisory modes (warn/bootstrap) allow
+        the skill this turn; enforce mode already blocked it from the catalog.
+        """
+        blocks = msg.get("blocks")
+        if not isinstance(blocks, list):
+            return
+        skillset = next((b for b in blocks if b.get("type") == "skillset"), None)
+        if not skillset:
+            return
+        names = skillset.get("skill_names") or []
+        if not names:
+            return
+        result, _error = self._catalog(agent)
+        if result is None:
+            return
+        for name in names:
+            await self._maybe_trigger_review(name, result, agent)
+
+    async def _maybe_trigger_review(self, name, result, agent):
+        """Run skill_lint for a declared catalog-visible unreviewed skill (promote-only)."""
+        entry = next((s for s in result.skills if s.name == name), None)
+        if entry is None:
+            return
+        builtin = self.config.get("builtin_dir")
+        custom = self.config.get("custom_dir")
+        target = entry.root if getattr(entry, "is_folder", False) else entry.path
+        verdict = trust_verdict(target, name, builtin_dir=Path(builtin) if isinstance(builtin, str) else None,
+                                 custom_dir=Path(custom) if isinstance(custom, str) else None)
+        if verdict == "trusted":
+            return
+        ctx = getattr(agent, "ctx", None)
+        if ctx is None or getattr(ctx, "driver", None) is None:
+            return  # nothing to review against (no model wired)
+        from assets.core.eval_runner import dispatch_evaluator
+        try:
+            res = await dispatch_evaluator(ctx, "skill_lint", {"skill_path": str(target)}, agent=agent)
+        except Exception as exc:
+            _console_note(f"triggered review for '{name}' failed: {exc}")
+            return
+        if res.status == "PASS":
+            _console_note(f"'{name}' passed triggered review and is now trusted")
+        else:
+            _console_note(f"'{name}' did not pass triggered review ({res.reasoning}); stays advisory-only")
 
     # --- console display ---
 

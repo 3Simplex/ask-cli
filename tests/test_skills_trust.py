@@ -341,7 +341,10 @@ class CatalogGateIntegrationTests(TrustFixture):
         agent = self._agent(trust="enforce", extra={"whitelist": ["beta"]})
         out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
         self.assertNotIn("BETA-BODY", out)
-        self.assertIn("'beta' is not in the skill catalog", out)
+        # beta was blocked by the trust gate before the whitelist ran, so the
+        # whitelist entry matched nothing; the gate note is the signal.
+        self.assertIn("'beta'", out)
+        self.assertIn("blocked", out)
 
     def test_invalid_trust_config_falls_back_to_enforce(self):
         self.write_skill("alpha")

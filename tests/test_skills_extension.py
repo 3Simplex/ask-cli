@@ -109,7 +109,7 @@ class CatalogInjectionTests(FixtureMixin):
         self.assertIn("v1.0.0", out)
         self.assertIn("(builtin)", out)
         self.assertIn("Use when the task needs thing alpha. Not for unrelated tasks.", out)
-        self.assertIn(str(self.builtin / "alpha.md"), out)
+        self.assertNotIn("Path:", out)  # regression guard: catalog must not render paths
         # activation protocol + declaration syntax
         self.assertIn("not active until loaded", out)
         self.assertIn("<skillset>name, name</skillset>", out)
@@ -527,6 +527,84 @@ class RegistrationTests(unittest.TestCase):
         profile_path = Path(__file__).resolve().parent.parent / "assets" / "agents" / "ask.json"
         data = json.loads(profile_path.read_text())
         self.assertIn("skills", data.get("extensions", {}))
+
+
+
+
+class WhitelistTests(FixtureMixin):
+    def test_hide_mode_filters_catalog_to_whitelist(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(extra_ext={"whitelist": ["alpha"]})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertNotIn("`beta`", out)
+
+    def test_visible_mode_keeps_catalog_but_blocks_declaration(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(extra_ext={"whitelist": ["alpha"], "whitelist_mode": "visible"})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("`beta`", out)  # still visible in catalog
+        self.assertIn("shown but not declarable", out)
+        # Declaring beta should be rejected (dropped from active set)
+        msg = {"id": "ast_1", "role": "assistant", "content": "<skillset>beta</skillset>"}
+        for e in agent.get_active_extensions():
+            e.on_assistant_message(msg, agent)
+        spans = [b for b in msg.get("blocks", []) if b["type"] == "skillset"]
+        self.assertEqual(len(spans), 1)
+        self.assertEqual(spans[0]["skill_names"], [])  # beta rejected
+
+    def test_directory_entry_expands_to_folder_skills_under_it(self):
+        # The scanner only finds top-level and folder-form skills, so a
+        # directory whitelist entry matches what it actually scanned there.
+        sub = self.builtin / "myfolder"
+        sub.mkdir()
+        (sub / "SKILL.md").write_text(_skill_file("myfolder"))
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent(extra_ext={"whitelist": [str(sub)]})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`myfolder`", out)
+        self.assertNotIn("`alpha`", out)
+
+    def test_unknown_whitelist_name_noted_and_skipped(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent(extra_ext={"whitelist": ["alpha", "nonexistent"]})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("'nonexistent' matched no skills", out)
+
+    def test_empty_whitelist_means_no_filtering(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(extra_ext={"whitelist": []})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("`beta`", out)
+
+    def test_absent_whitelist_means_no_filtering(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent()  # no whitelist config
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("`beta`", out)
+
+    def test_invalid_whitelist_mode_falls_back_to_hide(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(extra_ext={"whitelist": ["alpha"], "whitelist_mode": "nonsense"})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertNotIn("`beta`", out)
 
 
 if __name__ == "__main__":

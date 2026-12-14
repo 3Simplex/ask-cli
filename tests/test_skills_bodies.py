@@ -13,7 +13,7 @@ from pathlib import Path
 
 from assets.agent import Agent
 from assets.core.blocks import tick_turn_blocks
-from assets.extensions.skills import _ACTIVE_HEADING, _LOADED_HEADING
+from assets.extensions.skills import _ACTIVE_HEADING
 
 
 def skill_file(name, version="1.0.0", body=None):
@@ -129,98 +129,6 @@ class BodyFixtureMixin(unittest.TestCase):
             elif isinstance(c, list):
                 out.append(str(c))
         return "\n".join(out)
-
-
-class WhitelistTierTests(BodyFixtureMixin):
-    def test_whitelist_body_in_system_prompt(self):
-        self.write_skill("alpha", body="# Alpha body\nALPHA-BODY-MARKER-9f3a")
-        agent = self.make_agent(skills_config={"whitelist": ["alpha"]})
-        payload = self.payload(agent, [{"role": "user", "content": "hi"}])
-        system = payload["messages"][0]["content"]
-        self.assertIn(_LOADED_HEADING, system)
-        self.assertIn("ALPHA-BODY-MARKER-9f3a", system)
-        self.assertIn("#### alpha", system)
-
-    def test_state_whitelist_replaces_agent_whitelist(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        self.write_skill("beta", body="BETA-BODY")
-        agent = self.make_agent()
-        # agent-level whitelist
-        agent.profile["extensions"]["skills"]["whitelist"] = ["alpha"]
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertIn("ALPHA-BODY", system)
-        self.assertNotIn("BETA-BODY", system)
-        # state-level whitelist REPLACES the agent list (allowed_tools semantics)
-        agent.state_name = "s2"
-        agent.states["s2"]["extensions"] = {"skills": {"whitelist": ["beta"]}}
-        system2 = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertIn("BETA-BODY", system2)
-        self.assertNotIn("ALPHA-BODY", system2)
-
-    def test_unknown_and_invalid_whitelist_names_note_no_crash(self):
-        self.write_skill("alpha")
-        # "ghost" is unknown; "broken" fails structural validation (bad semver ->
-        # excluded from the catalog by the scanner), so both degrade to notes.
-        (self.builtin / "broken.md").write_text(skill_file("broken", version="1.0"))
-        agent = self.make_agent(skills_config={"whitelist": ["alpha", "ghost", "broken"]})
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertIn("alpha", system)
-        self.assertIn("Whitelist notes:", system)
-        self.assertIn("'ghost' is not in the skill catalog", system)
-        self.assertIn("'broken' is not in the skill catalog", system)
-
-    def test_frontmatter_stripped_from_injected_body(self):
-        self.write_skill("alpha")
-        agent = self.make_agent(skills_config={"whitelist": ["alpha"]})
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        # isolate the LOADED section: the catalog section above it legitimately
-        # renders the description (that is the routing signal), so the
-        # frontmatter-stripping contract applies to the injected BODY only.
-        loaded = system.split(_LOADED_HEADING, 1)[1].split("### TOOL GLOSSARY")[0]
-        self.assertIn("Follow the alpha procedure carefully.", loaded)
-        self.assertNotIn("Use when the task needs thing alpha", loaded)
-        self.assertNotIn("version:", loaded)
-        self.assertNotIn("author:", loaded)
-        self.assertNotIn("authored:", loaded)
-        self.assertNotIn("license:", loaded)
-        # and the catalog still carries the description for routing
-        self.assertIn("Use when the task needs thing alpha", system)
-
-    def test_folder_form_body_used_and_references_never_injected(self):
-        self.write_folder_skill("gamma", body="GAMMA-FOLDER-BODY", ref_content="GAMMA-SECRET-REF")
-        agent = self.make_agent(skills_config={"whitelist": ["gamma"]})
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertIn("GAMMA-FOLDER-BODY", system)
-        self.assertIn("#### gamma", system)
-        # level-3 disclosure: references are read on demand, never injected
-        self.assertNotIn("GAMMA-SECRET-REF", system)
-
-    def test_deleted_skill_leaves_catalog_on_next_turn(self):
-        # Fresh scan each turn: a skill removed from disk leaves the catalog
-        # immediately — no stale entry survives until a state transition.
-        path = self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent(skills_config={"whitelist": ["alpha"]})
-        system1 = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertIn("ALPHA-BODY", system1)
-        path.unlink()
-        system2 = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertNotIn("ALPHA-BODY", system2)
-        self.assertIn("Whitelist notes:", system2)
-        self.assertIn("'alpha' is not in the skill catalog", system2)
-
-    def test_no_whitelist_no_loaded_section(self):
-        self.write_skill("alpha")
-        agent = self.make_agent()
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertNotIn(_LOADED_HEADING, system)
-        self.assertIn("`alpha`", system)  # catalog entry still rendered
-
-    def test_invalid_whitelist_config_ignored(self):
-        self.write_skill("alpha")
-        agent = self.make_agent(skills_config={"whitelist": "not-a-list"})
-        system = self.payload(agent, [{"role": "user", "content": "hi"}])["messages"][0]["content"]
-        self.assertNotIn(_LOADED_HEADING, system)
-        self.assertIn("`alpha`", system)
 
 
 class TaskTierBodyTests(BodyFixtureMixin):
@@ -412,7 +320,7 @@ class ResilienceTests(BodyFixtureMixin):
         self.sync(agent, msgs)  # declaration name unknown -> empty set -> no body
         system = self.payload(agent, msgs)["messages"][0]["content"]
         self.assertIn("Whitelist notes:", system)
-        self.assertIn("'alpha' is not in the skill catalog", system)
+        self.assertIn("'alpha' matched no skills", system)
         self.assertNotIn("ACTIVE SKILLS", self.wire_texts(self.payload(agent, msgs)))
 
     def test_sync_on_empty_history_no_op(self):

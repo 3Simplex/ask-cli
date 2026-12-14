@@ -45,6 +45,10 @@ class BaseExtension:
         """Optionally parse/annotate an assistant message right after completion."""
         pass
 
+    async def on_assistant_message_async(self, msg: Dict[str, Any], agent) -> None:
+        """Optional async post-processor (awaitable seam for LLM calls etc.)."""
+        pass
+
     def format_display(self, text: str, msg: Dict[str, Any], agent) -> str:
         """Optionally filter/transform assistant text before console rendering."""
         return text

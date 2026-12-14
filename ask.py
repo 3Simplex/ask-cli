@@ -1059,6 +1059,8 @@ async def main():
         active_extensions = agent.get_active_extensions()
         for ext in active_extensions:
             ext.on_assistant_message(ast_msg, agent)
+        for ext in active_extensions:
+            await ext.on_assistant_message_async(ast_msg, agent)
         if raw_reasoning:
             thinking_active = bool(last_spec and last_spec.thinking_enabled)
             preserve_reasoning = bool(last_spec and last_spec.template_kwargs.get("preserve_thinking"))

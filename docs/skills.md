@@ -64,7 +64,7 @@ bundled skill and the built-in `version` is newer, a staleness note is emitted.
 ## Discovery & activation
 
 The **skills extension** (`@ask_extension(name="skills")`) scans both directories,
-validates structure, and injects a **catalog** (name + description + path per skill)
+validates structure, and injects a **catalog** (name + description per skill)
 into the system prompt. The catalog is re-scanned every turn, so mid-session
 installs, approvals, and removals surface on the next turn; the cache only keeps
 the rendered output byte-stable when content is unchanged (prompt-prefix caching).
@@ -85,13 +85,15 @@ Two paths an agent may take toward a skill — only one of them activates:
    ingestion and is always allowed (authoring, reviewing, debugging untrusted skills
    included). It confers no trust status and never activates a skill. Only a
    `<skillset>` declaration carries a trust verdict and loads instructions; do not
-   treat a read SKILL.md as vetted or active content. (The catalog currently lists
-   each skill's path; path-free catalog rendering is pending — see
-   `.scratch/ask-harness-proposals.md`.)
+   treat a read SKILL.md as vetted or active content.
 
-A **whitelist** tier (`"whitelist": ["name", …]` in the extension config, on the agent
-or a state) injects full skill bodies into the system prompt up front. A state-level
-whitelist replaces the agent-level list (same replacement semantics as `allowed_tools`).
+A **whitelist** (`"whitelist": ["name", "path/to/dir", …]` in the extension config, on the
+agent or a state) is an allow-list filter: only the named skills (and every catalog
+skill under any listed directory, at any depth) appear in the catalog and are
+declarable via `<skillset>`. A state-level whitelist replaces the agent-level list
+(same replacement semantics as `allowed_tools`). `"whitelist_mode": "hide"` (default)
+drops non-whitelisted skills entirely; `"visible"` shows them in the catalog but
+rejects `<skillset>` declarations for them. Absent or empty whitelist → no filtering.
 
 ## Body lifecycle
 
