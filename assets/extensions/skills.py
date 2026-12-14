@@ -34,10 +34,13 @@ Slice 5 adds the RUNTIME TRUST GATE (design §11): after each scan, catalog
 entries are checked against their trust-domain review stores (skill_review.
 apply_trust_gate). Tampered content (hash differs from an approved record)
 is always blocked; unapproved skills are blocked in "enforce" mode (the
-default — "block by default for unhashed skills") or noted-and-allowed in
-"warn" mode. The gate degrades to advisory while NO review stores exist yet
-(bootstrap), and it fails OPEN with a console note if it ever crashes —
-consistent with the harness's degrade-with-note philosophy. Blocked skills
+default — "block by default for unhashed skills"), noted-and-allowed in
+"warn" mode, and noted-and-allowed-in-lint mode in "lint" mode, where the
+triggered skill_lint review at declaration time is enforceable: a FAIL
+verdict drops the declared skill for that turn. The gate degrades to "lint"
+while NO review stores exist yet (bootstrap), and it fails OPEN with a
+console note if it ever crashes — consistent with the harness's
+degrade-with-note philosophy. Blocked skills
 vanish from the catalog entirely, so every downstream path (catalog
 rendering, <skillset> validation, whitelist, body injection) treats them as
 unknown names by construction.
@@ -514,10 +517,12 @@ class SkillsExtension(BaseExtension):
     async def on_assistant_message_async(self, msg, agent):
         """Async post-processor: triggered review for declared untrusted skills.
 
-        Promote-only: runs skill_lint (skill_hash records PASS) for each
-        declared name that is catalog-visible but not yet trusted. Never
-        drops the current declaration — advisory modes (warn/bootstrap) allow
-        the skill this turn; enforce mode already blocked it from the catalog.
+        Runs skill_lint (skill_hash records PASS) for each declared name that
+        is catalog-visible but not yet trusted. Advisory modes (warn) keep
+        the declaration regardless of the verdict; enforce mode never reaches
+        here (unapproved skills were already blocked from the catalog); in
+        "lint" mode a FAIL verdict drops the declared name from the live
+        skillset block for this turn (see _drop_declared_skill).
         """
         blocks = msg.get("blocks")
         if not isinstance(blocks, list):
@@ -532,10 +537,13 @@ class SkillsExtension(BaseExtension):
         if result is None:
             return
         for name in names:
-            await self._maybe_trigger_review(name, result, agent)
+            await self._maybe_trigger_review(name, result, agent, skillset)
 
-    async def _maybe_trigger_review(self, name, result, agent):
-        """Run skill_lint for a declared catalog-visible unreviewed skill (promote-only)."""
+    async def _maybe_trigger_review(self, name, result, agent, skillset=None):
+        """Run skill_lint for a declared catalog-visible unreviewed skill.
+
+        Promote-only in advisory modes; enforceable under trust="lint"
+        (FAIL drops the declaration this turn)."""
         entry = next((s for s in result.skills if s.name == name), None)
         if entry is None:
             return
@@ -557,8 +565,39 @@ class SkillsExtension(BaseExtension):
             return
         if res.status == "PASS":
             _console_note(f"'{name}' passed triggered review and is now trusted")
+        elif self._trust_mode() == "lint":
+            self._drop_declared_skill(name, res, agent, skillset)
         else:
             _console_note(f"'{name}' did not pass triggered review ({res.reasoning}); stays advisory-only")
+
+    def _drop_declared_skill(self, name, res, agent, skillset) -> None:
+        """trust="lint" enforcement: remove one FAILED name from the live
+        skillset block. Mutates the block's harness metadata (skill_names)
+        only — its raw "content" span stays the faithful record of what the
+        agent declared (wire replay). The body snapshot for this turn is
+        reconciled away on the next sync_history pass (the latest declaration
+        no longer lists the name); a console note + journal event make the
+        drop visible and durable."""
+        if skillset is None:
+            return
+        names = skillset.get("skill_names") or []
+        if name not in names:
+            return
+        skillset["skill_names"] = [n for n in names if n != name]
+        _console_note(
+            f"'{name}' failed triggered skill_lint ({res.reasoning}); dropped from the active skillset"
+        )
+        journal = getattr(getattr(agent, "ctx", None), "journal", None)
+        if journal:
+            try:
+                journal.record("SKILL_LINT_DROPPED", {
+                    "name": name,
+                    "reasoning": str(getattr(res, "reasoning", "") or ""),
+                    "turn": getattr(agent, "_turn_count", 0),
+                    "state": getattr(agent, "state_name", None),
+                })
+            except Exception:
+                pass
 
     # --- console display ---
 

@@ -31,8 +31,10 @@ STORE_FILENAME = "reviews.json"
 
 # Trust-gate policies (design §11). "enforce" blocks skills with no approved
 # record AND tampered ones; "warn" blocks tampered ones but only notes the
-# unapproved; "off" skips the gate entirely.
-TRUST_MODES = ("enforce", "warn", "off")
+# unapproved (pure advisory); "lint" blocks tampered ones, notes the
+# unapproved, and lets the extension's triggered skill_lint drop a declared
+# skill on a FAIL verdict; "off" skips the gate entirely.
+TRUST_MODES = ("enforce", "warn", "lint", "off")
 DEFAULT_TRUST_MODE = "enforce"
 
 
@@ -265,9 +267,10 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
 
     Bootstrap: when mode is "enforce" but NEITHER trust store exists yet (a
     fresh checkout where no skill has been reviewed), enforcement would empty
-    the catalog and make the harness unusable, so the gate degrades to advisory
-    ("warn") for that scan and says so. Once any store exists, enforcement is
-    full. Tampered skills are blocked in every non-off mode.
+    the catalog and make the harness unusable, so the gate degrades to "lint"
+    for that scan and says so (declared skills still get a triggered
+    skill_lint that drops them on FAIL). Once any store exists, enforcement
+    is full. Tampered skills are blocked in every non-off mode.
     """
     if mode not in TRUST_MODES:
         mode = DEFAULT_TRUST_MODE
@@ -287,8 +290,8 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
             for skill in entries
         }
         if not any(store.is_file() for store in consulted):
-            mode = "warn"
-            notes.append("[trust] no review stores found yet; gate is advisory — run `ask -e skill_lint <skill>` to approve skills and enable enforcement")
+            mode = "lint"
+            notes.append("[trust] no review stores found yet; enforce degraded to lint mode — declared skills get a triggered `skill_lint` (FAIL drops them); run `ask -e skill_lint <skill>` to approve skills and enable enforcement")
 
     kept = []
     for skill in entries:
@@ -315,6 +318,9 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
         else:  # unapproved
             if mode == "enforce":
                 notes.append(f"[trust] '{skill.name}' has no approved review record; blocked — run `ask -e skill_lint {target}` to approve")
+            elif mode == "lint":
+                notes.append(f"[trust] '{skill.name}' not yet reviewed; allowed pending triggered `skill_lint` (a FAIL verdict drops it on declare)")
+                kept.append(skill)
             else:
                 notes.append(f"[trust] '{skill.name}' not yet reviewed; allowed (advisory)")
                 kept.append(skill)

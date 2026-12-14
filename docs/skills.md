@@ -128,13 +128,23 @@ The pipeline rides existing evaluator/hook machinery:
 
 At runtime the **trust gate** checks each catalog entry against its store:
 
-- **Tampered** (hash differs from an approved record) → always blocked.
-- **Unapproved** (no record) → blocked in `enforce` mode (the default), noted-and-allowed
-  in `warn` mode.
-- The gate degrades to advisory while *no* review store exists yet (a fresh checkout),
+- **Tampered** (hash differs from an approved record) → always blocked (every mode except `off`).
+- **Unapproved** (no record):
+  - `enforce` (default) → blocked from the catalog.
+  - `warn` → noted (`not yet reviewed; allowed (advisory)`) and kept.
+  - `lint` → noted and kept, but the **triggered review** below becomes enforceable: a
+    `skill_lint` FAIL verdict drops the skill from the current turn's skillset.
+- The gate degrades to `lint` while *no* review store exists yet (a fresh checkout),
   and fails open with a console note if it ever errors.
 
-Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"off"`.
+**Triggered review** (all modes): when a declaration names a catalog-visible skill that
+is not yet trusted, `skill_lint` runs for it right after the declaration and `skill_hash`
+records a PASS as usual. In `warn` mode (and while bootstrapped in `lint` mode before any
+store exists) a FAIL only prints a note; in `lint` mode a FAIL drops the name from the
+live `<skillset>` block for that turn (console note + `SKILL_LINT_DROPPED` journal event).
+The raw declaration span is left intact as the faithful record of what was declared.
+
+Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"lint"` | `"off"`.
 
 Two protections keep the hash meaningful:
 

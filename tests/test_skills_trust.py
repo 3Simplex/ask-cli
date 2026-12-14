@@ -1,7 +1,7 @@
 """Slice 5 tests: the runtime trust gate — trust_verdict, apply_trust_gate,
-the enforce/warn/off policies, the no-store bootstrap, folder-hash
-consistency, and the gate's effect on the catalog / declaration / whitelist
-paths.
+the enforce/warn/lint/off policies, the no-store bootstrap, folder-hash
+consistency, the gate's effect on the catalog / declaration / whitelist
+paths, and the lint mode's triggered-review drop.
 
 Contract source: .scratch/skills-design.md §11 (trust & approval). All
 fixtures are hermetic (temp dirs via extension config); nothing reads the
@@ -197,7 +197,7 @@ class ApplyTrustGateTests(TrustFixture):
         self.assertNotIn("beta", names)
         self.assertTrue(any("tampered" in n for n in notes), notes)
 
-    def test_bootstrap_enforce_without_stores_degrades_to_advisory(self):
+    def test_bootstrap_enforce_without_stores_degrades_to_lint(self):
         self.write_skill("alpha")
         self.write_skill("beta")
         # No review stores at all.
@@ -207,10 +207,11 @@ class ApplyTrustGateTests(TrustFixture):
         kept, notes = apply_trust_gate(
             result.skills, "enforce", builtin_dir=self.builtin, custom_dir=self.custom,
         )
-        # both allowed (advisory), with a bootstrap note
+        # both allowed pending triggered lint, with a bootstrap note naming lint
         self.assertEqual(sorted(s.name for s in kept), ["alpha", "beta"])
         self.assertTrue(any("no review stores" in n for n in notes), notes)
         self.assertTrue(any("not yet reviewed" in n for n in notes), notes)
+        self.assertTrue(any("lint mode" in n for n in notes), notes)
 
     def test_bootstrap_does_not_fire_when_user_store_exists(self):
         self.write_skill("alpha", where=self.custom)
@@ -365,6 +366,77 @@ class CatalogGateIntegrationTests(TrustFixture):
         out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
         self.assertIn("`alpha`", out)
         self.assertNotIn("`beta`", out)
+
+    # --- lint mode: catalog advisory + triggered-review drop ---
+
+    def test_lint_lists_unapproved_with_triggered_review_note(self):
+        self.approve(self.write_skill("alpha"))   # store exists -> not the bootstrap path
+        (self.builtin / "gamma.md").write_text(skill_file("gamma"))
+        agent = self._agent(trust="lint")
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)             # trusted -> listed
+        self.assertIn("`gamma`", out)             # unapproved -> kept pending triggered review
+        self.assertIn("not yet reviewed", out)
+
+    def test_lint_blocks_tampered(self):
+        path = self.write_skill("alpha", body="ORIGINAL")
+        self.approve(path)
+        path.write_text(skill_file("alpha", body="TAMPERED"))
+        agent = self._agent(trust="lint")
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertNotIn("`alpha`", out)
+        self.assertIn("tampered", out)
+
+    def _fake_lint(self, monkey_status):
+        """Stub assets.core.eval_runner.dispatch_evaluator with a canned verdict."""
+        import assets.core.eval_runner as er
+        from assets.core.registry import EvalResult
+        original = er.dispatch_evaluator
+        async def fake(ctx, name, data, agent=None):
+            return EvalResult(status=monkey_status, reasoning="canned verdict")
+        er.dispatch_evaluator = fake
+        self.addCleanup(setattr, er, "dispatch_evaluator", original)
+
+    def _declare(self, agent, names):
+        msg = {"id": "ast_1", "role": "assistant", "content": "<skillset>" + ", ".join(names) + "</skillset>"}
+        self._ext(agent).on_assistant_message(msg, agent)
+        return msg
+
+    def test_lint_mode_drops_failed_trigger(self):
+        self._fake_lint("FAIL")
+        self.write_skill("beta")
+        agent = self._agent(trust="lint")
+        agent.ctx.driver = object()  # a model must be wired for the triggered review to run
+        msg = self._declare(agent, ["beta"])
+        import asyncio
+        asyncio.run(self._ext(agent).on_assistant_message_async(msg, agent))
+        span = [b for b in msg["blocks"] if b["type"] == "skillset"][0]
+        self.assertEqual(span["skill_names"], [])   # dropped for this turn
+        dropped = [e for e in agent.ctx.journal.events if e[0] == "SKILL_LINT_DROPPED"]
+        self.assertTrue(dropped and dropped[0][1]["name"] == "beta")
+
+    def test_warn_mode_keeps_failed_trigger(self):
+        self._fake_lint("FAIL")
+        self.write_skill("beta")
+        agent = self._agent(trust="warn")
+        agent.ctx.driver = object()
+        msg = self._declare(agent, ["beta"])
+        import asyncio
+        asyncio.run(self._ext(agent).on_assistant_message_async(msg, agent))
+        span = [b for b in msg["blocks"] if b["type"] == "skillset"][0]
+        self.assertEqual(span["skill_names"], ["beta"])   # advisory: nothing dropped
+        self.assertFalse(any(e[0] == "SKILL_LINT_DROPPED" for e in agent.ctx.journal.events))
+
+    def test_lint_mode_keeps_passed_trigger(self):
+        self._fake_lint("PASS")
+        self.write_skill("beta")
+        agent = self._agent(trust="lint")
+        agent.ctx.driver = object()
+        msg = self._declare(agent, ["beta"])
+        import asyncio
+        asyncio.run(self._ext(agent).on_assistant_message_async(msg, agent))
+        span = [b for b in msg["blocks"] if b["type"] == "skillset"][0]
+        self.assertEqual(span["skill_names"], ["beta"])
 
 
 def _scan(builtin, custom):
