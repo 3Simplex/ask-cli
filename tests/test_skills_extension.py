@@ -444,64 +444,76 @@ class InertnessTests(FixtureMixin):
 
 
 class RegistrationTests(unittest.TestCase):
-    def test_spinner_suffix_lists_active_skillset(self):
-        from assets.extensions.skills import _skillset_spinner_suffix
-        msgs = [{
-            "role": "assistant", "content": "", "gc": False,
-            "blocks": [{
-                "type": "skillset", "content": "<skillset>a, b</skillset>",
-                "expired": False, "skill_names": ["a", "b"],
-            }],
-        }]
-        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[a, b]")
+    # The spinner suffix reflects the live skills BODY SNAPSHOT (loaded_names),
+    # not the declaration tag: once a skill's body has dropped from the wire
+    # (left the catalog, unreadable/empty body), the spinner must stop claiming
+    # it is active. Sync bodies first via _sync_bodies in real use; here the
+    # snapshot messages are built directly.
 
-    def test_spinner_suffix_empty_when_no_declaration(self):
+    @staticmethod
+    def _snapshot(loaded, declared=None, gc=False, expired_block=False):
+        """A skills body-snapshot message as _sync_bodies writes it."""
+        return {
+            "role": "context", "extension": "skills", "gc": gc,
+            "skill_names": declared if declared is not None else loaded,
+            "loaded_names": loaded,
+            "blocks": [{"expired": expired_block}],
+        }
+
+    def test_spinner_suffix_lists_loaded_bodies(self):
+        from assets.extensions.skills import _skillset_spinner_suffix
+        self.assertEqual(
+            _skillset_spinner_suffix([self._snapshot(["a", "b"])]),
+            " | Skillset \\[a, b]",
+        )
+
+    def test_spinner_suffix_omits_declared_but_unloaded_names(self):
+        # Regression (reported bug): a skill that left the catalog mid-session
+        # keeps its name in the declaration block's skill_names, but its body
+        # is no longer loaded — the spinner must not list it.
+        from assets.extensions.skills import _skillset_spinner_suffix
+        msgs = [self._snapshot(["b"], declared=["a", "b"])]
+        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[b]")
+        # Every declared name failed to load -> nothing on the wire -> silent.
+        self.assertEqual(_skillset_spinner_suffix([self._snapshot([], declared=["a"])]), "")
+
+    def test_spinner_suffix_empty_when_no_snapshot(self):
         from assets.extensions.skills import _skillset_spinner_suffix
         self.assertEqual(_skillset_spinner_suffix([]), "")
         self.assertEqual(_skillset_spinner_suffix(None), "")
         self.assertEqual(
             _skillset_spinner_suffix([{"role": "user", "content": "hi"}]), ""
         )
+        # A declaration block alone (body never synced) is NOT "active": the
+        # grant lives in the body snapshot, not the tag.
+        decl_only = [{
+            "role": "assistant", "content": "", "gc": False,
+            "blocks": [{
+                "type": "skillset", "content": "<skillset>a</skillset>",
+                "expired": False, "skill_names": ["a"],
+            }],
+        }]
+        self.assertEqual(_skillset_spinner_suffix(decl_only), "")
 
-    def test_spinner_suffix_ignores_expired_and_gc_declarations(self):
+    def test_spinner_suffix_ignores_expired_and_gc_snapshots(self):
         from assets.extensions.skills import _skillset_spinner_suffix
-        live = {
-            "role": "assistant", "content": "", "gc": False,
-            "blocks": [{
-                "type": "skillset", "content": "<skillset>old</skillset>",
-                "expired": True, "skill_names": ["old"],
-            }],
-        }
-        gced = {
-            "role": "assistant", "content": "", "gc": True,
-            "blocks": [{
-                "type": "skillset", "content": "<skillset>gone</skillset>",
-                "expired": False, "skill_names": ["gone"],
-            }],
-        }
-        latest = {
-            "role": "assistant", "content": "", "gc": False,
-            "blocks": [{
-                "type": "skillset", "content": "<skillset>new</skillset>",
-                "expired": False, "skill_names": ["new"],
-            }],
-        }
-        self.assertEqual(_skillset_spinner_suffix([live]), "")
+        expired = self._snapshot(["old"], expired_block=True)
+        gced = self._snapshot(["gone"], gc=True)
+        self.assertEqual(_skillset_spinner_suffix([expired]), "")
         self.assertEqual(_skillset_spinner_suffix([gced]), "")
-        # A gc'd declaration followed by a live one: the gc'd message is
-        # skipped and the live declaration wins.
-        self.assertEqual(_skillset_spinner_suffix([gced, latest]), " | Skillset \\[new]")
-        # Latest declaration wins over older live ones (reverse scan).
-        older = {
-            "role": "assistant", "content": "", "gc": False,
-            "blocks": [{
-                "type": "skillset", "content": "<skillset>older</skillset>",
-                "expired": False, "skill_names": ["older"],
-            }],
-        }
-        self.assertEqual(
-            _skillset_spinner_suffix([older, latest]), " | Skillset \\[new]"
-        )
+        # A gc'd snapshot followed by a live one: the gc'd message is skipped
+        # and the live snapshot wins.
+        live = self._snapshot(["new"])
+        self.assertEqual(_skillset_spinner_suffix([gced, live]), " | Skillset \\[new]")
+
+    def test_spinner_suffix_falls_back_to_declared_names_without_loaded_metadata(self):
+        # Snapshots persisted before loaded_names existed (session resume):
+        # fall back to the declared set rather than showing nothing.
+        from assets.extensions.skills import _skillset_spinner_suffix
+        legacy = {"role": "context", "extension": "skills", "gc": False,
+                  "skill_names": ["legacy"],
+                  "blocks": [{"expired": False}]}
+        self.assertEqual(_skillset_spinner_suffix([legacy]), " | Skillset \\[legacy]")
 
     def test_spinner_suffix_survives_rich_markup_rendering(self):
         # Regression: rich treats "[hf-cli, ...]" as a style tag (lowercase
@@ -509,13 +521,7 @@ class RegistrationTests(unittest.TestCase):
         # escaped so the rendered text keeps its brackets.
         from rich.markup import render
         from assets.extensions.skills import _skillset_spinner_suffix
-        msgs = [{
-            "role": "assistant", "content": "", "gc": False,
-            "blocks": [{
-                "type": "skillset", "content": "<skillset>hf-cli</skillset>",
-                "expired": False, "skill_names": ["hf-cli"],
-            }],
-        }]
+        msgs = [self._snapshot(["hf-cli"])]
         spinner = f"Thinking [STATE]...{_skillset_spinner_suffix(msgs)}"
         rendered = render(spinner).plain
         self.assertEqual(rendered, "Thinking [STATE]... | Skillset [hf-cli]")

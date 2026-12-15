@@ -309,6 +309,69 @@ class TaskTierBodyTests(BodyFixtureMixin):
         self.assertEqual(removed[0][1]["names"], ["alpha"])
 
 
+class SpinnerVisibilityTests(BodyFixtureMixin):
+    """Regression: the spinner suffix must track BODY visibility, not the
+    declaration tag. Reported bug: a declared skill whose body has dropped
+    (it left the catalog mid-session) still showed as "active" in the spinner.
+
+    Exercises the real ask.py ordering: declare -> sync_history (which builds
+    the body snapshot) -> _skillset_spinner_suffix, per turn.
+    """
+
+    def test_spinner_tracks_body_not_declaration_when_skill_leaves_catalog(self):
+        from assets.extensions.skills import _skillset_spinner_suffix
+        path = self.write_skill("alpha", body="ALPHA-BODY")
+        self.write_skill("beta", body="BETA-BODY")
+        agent = self.make_agent()
+        msgs = []
+        # Turn 1: declare both. sync loads both bodies.
+        self.declare(agent, msgs, "Plan. <skillset>alpha, beta</skillset>")
+        self.sync(agent, msgs)
+        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[alpha, beta]")
+
+        # Turn 2: alpha leaves the catalog (removed / trust-blocked). After
+        # sync its body is gone from the wire; the spinner must drop alpha too.
+        path.unlink()
+        self.sync(agent, msgs)
+        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[beta]")
+        # the declaration block still lists alpha (frozen metadata) — the
+        # point of the fix is that the spinner no longer trusts it.
+        decl = [b for m in msgs for b in (m.get("blocks") or [])
+                if isinstance(b, dict) and b.get("type") == "skillset"]
+        self.assertIn("alpha", decl[0]["skill_names"])
+
+        # Turn 3: beta also leaves — nothing loaded, spinner silent.
+        (self.root / "builtin" / "beta.md").unlink()
+        self.sync(agent, msgs)
+        self.assertEqual(_skillset_spinner_suffix(msgs), "")
+
+    def test_spinner_empty_after_declaration_expires(self):
+        from assets.extensions.skills import _skillset_spinner_suffix
+        self.write_skill("alpha", body="ALPHA-BODY")
+        agent = self.make_agent()
+        msgs = []
+        self.declare(agent, msgs, "<skillset>alpha</skillset>")
+        self.sync(agent, msgs)
+        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[alpha]")
+        # tick the declaration past its TTL; sync drops the body silently.
+        for _ in range(3):
+            tick_turn_blocks(msgs, agent.state_name)
+        self.sync(agent, msgs)
+        self.assertEqual(_skillset_spinner_suffix(msgs), "")
+
+    def test_snapshot_records_loaded_names_subset_of_declared(self):
+        # _sync_bodies stamps loaded_names = the names that actually got a body
+        # section; declared-but-unloaded names are omitted.
+        self.write_skill("alpha", body="ALPHA-BODY")
+        agent = self.make_agent()
+        msgs = []
+        self.declare(agent, msgs, "<skillset>alpha, ghost</skillset>")  # ghost: never valid
+        self.sync(agent, msgs)
+        snapshot = next(m for m in msgs if m.get("extension") == "skills")
+        self.assertEqual(snapshot["skill_names"], ["alpha"])  # ghost dropped at declaration
+        self.assertEqual(snapshot["loaded_names"], ["alpha"])
+
+
 class ResilienceTests(BodyFixtureMixin):
     def test_missing_dirs_declaration_and_whitelist_no_crash(self):
         missing = str(self.root / "does-not-exist")

@@ -185,15 +185,27 @@ def _console_note(message: str) -> None:
 
 
 def _skillset_spinner_suffix(internal_msgs) -> str:
-    """Console spinner suffix for the skills currently loaded this turn.
+    """Console spinner suffix for the skills whose bodies are actually loaded.
 
-    Returns e.g. " | Skillset [hf-cli, nixos-clayton]" when a skillset is
-    active, or "" when nothing is loaded (no empty brackets). Derived from
+    Reflects the live skills body snapshot (what is on the wire this turn),
+    NOT the declaration tag: a declared skill whose body did not load (it
+    left the catalog, or its body is unreadable/empty) is omitted, so the
+    spinner never claims a skill is active once its body has dropped.
+    Returns e.g. " | Skillset [hf-cli, nixos-clayton]" when bodies are
+    loaded, or "" when nothing is (no empty brackets). Derived from
     the history blocks on every call — never from an instance attribute —
     because extensions are re-instantiated on every get_active_extensions
     call (module docstring: any cache lives on the agent object).
     """
-    names = _dedupe(SkillsExtension._latest_declaration_names(internal_msgs or []))
+    snapshot = SkillsExtension._live_snapshot(internal_msgs or [])
+    if snapshot is None:
+        return ""
+    names = snapshot.get("loaded_names")
+    if names is None:
+        # Snapshots written before loaded_names was tracked: fall back to
+        # the declared set so a resumed session keeps showing its skillset.
+        names = snapshot.get("skill_names")
+    names = _dedupe(names or [])
     if not names:
         return ""
     # The spinner text is a rich renderable: escape the brackets, or rich
@@ -693,6 +705,7 @@ class SkillsExtension(BaseExtension):
         catalog = {s.name: s for s in result.skills}
         sections = [_ACTIVE_HEADING]
         notes: List[str] = []
+        loaded_names: List[str] = []
         for name in names:
             entry = catalog.get(name)
             if entry is None:
@@ -706,6 +719,7 @@ class SkillsExtension(BaseExtension):
                 notes.append(f"'{name}' has an empty body (skipped)")
                 continue
             sections.append(f"#### {name}\n{body.strip()}")
+            loaded_names.append(name)
         if notes:
             sections.append("Notes: " + "; ".join(notes))
         content = "\n\n".join(sections)
@@ -735,6 +749,7 @@ class SkillsExtension(BaseExtension):
             "call_id": f"call_skl_{uuid.uuid4().hex[:8]}",
             "extension": "skills",
             "skill_names": names,
+            "loaded_names": loaded_names,
             "origin_state": getattr(agent, "state_name", "none"),
             "gc": False,
             "content": content,
