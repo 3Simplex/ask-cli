@@ -17,6 +17,7 @@ from assets.core.skill_review import (
     apply_trust_gate,
     make_record,
     resolve_store,
+    trust_record,
     trust_verdict,
     write_record,
 )
@@ -91,6 +92,17 @@ class TrustFixture(unittest.TestCase):
         write_record(store, name, record)
         return record
 
+    def fail(self, skill_path, reasoning="stubbed lint failure", builtin_dir=None, custom_dir=None):
+        """Record a FAIL verdict (with reasoning) via the real pipeline helpers,
+        exactly as skill_hash does after a failed skill_lint. Pass explicit
+        dirs when the skill lives outside the fixture's builtin/custom."""
+        builtin_dir = self.builtin if builtin_dir is None else builtin_dir
+        custom_dir = self.custom if custom_dir is None else custom_dir
+        name, record = make_record(skill_path, verdict="FAIL", reasoning=reasoning)
+        store = resolve_store(skill_path, builtin_dir=builtin_dir, custom_dir=custom_dir)
+        write_record(store, name, record)
+        return record
+
     def dev_store(self):
         return self.builtin / "reviews.json"
 
@@ -123,6 +135,14 @@ class TrustVerdictTests(TrustFixture):
             trust_verdict(path, "alpha", builtin_dir=self.builtin, custom_dir=self.custom),
             "tampered",
         )
+
+    def test_failed_when_record_is_a_verdict_fail_with_matching_hash(self):
+        path = self.write_skill("alpha")
+        self.fail(path)
+        verdict, record = trust_record(path, "alpha", builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(verdict, "failed")
+        self.assertEqual(record["verdict"], "FAIL")
+        self.assertEqual(record["reasoning"], "stubbed lint failure")
 
     def test_unreadable_when_file_missing(self):
         path = self.write_skill("alpha")
@@ -238,6 +258,45 @@ class ApplyTrustGateTests(TrustFixture):
     def test_empty_entries_produce_no_notes(self):
         kept, notes = apply_trust_gate([], "enforce", builtin_dir=self.builtin, custom_dir=self.custom)
         self.assertEqual(kept, [])
+        self.assertEqual(notes, [])
+
+    def test_recorded_fail_blocks_in_every_non_off_mode_with_stored_reason(self):
+        # Fail fast: content matching a recorded FAIL verdict is blocked in
+        # enforce/warn/lint with the stored reasoning, and NOT re-reviewed.
+        # (Editing the skill changes the hash and re-opens review; "off" skips
+        # the gate entirely — covered separately.) Each mode gets a HERMETIC
+        # dir pair so no reviews.json store leaks between subtests.
+        import tempfile as _tempfile
+        for mode in ("enforce", "warn", "lint"):
+            with self.subTest(mode=mode):
+                tmp = _tempfile.TemporaryDirectory()
+                self.addCleanup(tmp.cleanup)
+                base = Path(tmp.name)
+                b, cu = base / "builtin", base / "custom"
+                b.mkdir(); cu.mkdir()
+                path = b / "alpha.md"
+                path.write_text(skill_file("alpha"))
+                self.fail(path, reasoning=f"verdict reason for {mode}", builtin_dir=b, custom_dir=cu)
+                result = _scan(b, cu)
+                kept, notes = apply_trust_gate(
+                    result.skills, mode, builtin_dir=b, custom_dir=cu,
+                )
+                self.assertEqual(kept, [])
+                self.assertTrue(
+                    any("'alpha'" in n and "previously failed" in n
+                        and f"verdict reason for {mode}" in n for n in notes),
+                    notes,
+                )
+
+    def test_off_mode_keeps_recorded_fail_content(self):
+        # "off" skips the gate entirely: a FAIL record does not block.
+        path = self.write_skill("alpha")
+        self.fail(path)
+        kept, notes = apply_trust_gate(
+            _scan(self.builtin, self.custom).skills, "off",
+            builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        self.assertEqual([s.name for s in kept], ["alpha"])
         self.assertEqual(notes, [])
 
 
@@ -378,14 +437,17 @@ class CatalogGateIntegrationTests(TrustFixture):
         self.assertIn("`gamma`", out)             # unapproved -> kept pending triggered review
         self.assertIn("not yet reviewed", out)
 
-    def test_lint_blocks_tampered(self):
+    def test_lint_keeps_tampered_pending_trigger(self):
         path = self.write_skill("alpha", body="ORIGINAL")
         self.approve(path)
         path.write_text(skill_file("alpha", body="TAMPERED"))
         agent = self._agent(trust="lint")
         out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
-        self.assertNotIn("`alpha`", out)
+        # lint mode: tampered stays catalog-visible so declaring it triggers
+        # skill_lint (PASS re-approves, FAIL drops it on declare).
+        self.assertIn("`alpha`", out)
         self.assertIn("tampered", out)
+        self.assertIn("triggered `skill_lint`", out)
 
     def _fake_lint(self, monkey_status):
         """Stub assets.core.eval_runner.dispatch_evaluator with a canned verdict."""

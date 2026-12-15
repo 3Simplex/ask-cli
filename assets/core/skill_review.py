@@ -31,9 +31,13 @@ STORE_FILENAME = "reviews.json"
 
 # Trust-gate policies (design §11). "enforce" blocks skills with no approved
 # record AND tampered ones; "warn" blocks tampered ones but only notes the
-# unapproved (pure advisory); "lint" blocks tampered ones, notes the
-# unapproved, and lets the extension's triggered skill_lint drop a declared
-# skill on a FAIL verdict; "off" skips the gate entirely.
+# unapproved (pure advisory); "lint" keeps tampered skills catalog-visible so
+# a declaration triggers skill_lint (PASS re-approves the changed content;
+# FAIL drops the declared skill for that turn and records the FAIL verdict),
+# notes the unapproved, and lets the extension's triggered skill_lint drop a
+# declared skill on a FAIL verdict; "off" skips the gate entirely. Content
+# matching a recorded FAIL verdict is blocked in every non-off mode with the
+# stored reasoning (fail fast — no re-review while the hash matches).
 TRUST_MODES = ("enforce", "warn", "lint", "off")
 DEFAULT_TRUST_MODE = "enforce"
 
@@ -204,12 +208,16 @@ def write_record(store_path, skill_name: str, record: dict) -> None:
     p.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def make_record(skill_path) -> Tuple[str, dict]:
+def make_record(skill_path, verdict: str = "PASS", reasoning: str = "") -> Tuple[str, dict]:
     """Build the review record for a skill file. Returns (skill_name, record).
 
     Record shape is design §4.1: hash, verdict, evaluator_version,
-    reviewed_at, author, version. The skill file is only READ — never
-    mutated — so hashing and authoring are decoupled.
+    reviewed_at, author, version (+ reasoning on a FAIL verdict). The skill
+    file is only READ — never mutated — so hashing and authoring are
+    decoupled. A FAIL record binds the verdict reasoning to the content hash
+    so repeat declarations of the SAME failing content fail fast (with the
+    stored reason) instead of re-running the review; editing the content
+    changes the hash and re-opens review.
     """
     p = Path(skill_path)
     digest = content_hash(_content_target(p))
@@ -225,36 +233,48 @@ def make_record(skill_path) -> Tuple[str, dict]:
         pass  # content_hash already failed loudly upstream; stay graceful here
     record = {
         "hash": digest,
-        "verdict": "PASS",
+        "verdict": verdict,
         "evaluator_version": f"{EVALUATOR_NAME}@{EVALUATOR_VERSION}",
         "reviewed_at": datetime.now(timezone.utc).isoformat(),
         "author": author,
         "version": version,
     }
+    if verdict != "PASS":
+        record["reasoning"] = reasoning
     return name, record
 
 
-def trust_verdict(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> str:
-    """Classify one skill against its trust-domain store.
+def trust_record(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> Tuple[str, Optional[dict]]:
+    """Classify one skill AND return its store record. Returns (verdict, record|None).
 
-    Returns one of:
-      "trusted"    — a record exists and its hash matches the content on disk.
+    Verdicts:
+      "trusted"    — a PASS record exists and its hash matches the content on disk.
+      "failed"     — a FAIL record exists and its hash matches the current content
+                     (the review verdict reasoning is carried on the record; the
+                     gate fails fast with it instead of re-reviewing).
       "tampered"   — a record exists but its hash no longer matches (the content
-                     changed after approval — the bundled-skill tamper check).
+                     changed after the review — the bundled-skill tamper check).
       "unapproved" — no record for this skill in its store.
       "unreadable" — the content cannot be hashed (missing/unreadable file).
     """
     try:
         digest = content_hash(_content_target(skill_path))
     except Exception:
-        return "unreadable"
+        return "unreadable", None
     store = resolve_store(skill_path, builtin_dir=builtin_dir, custom_dir=custom_dir)
     record = load_records(store).get(skill_name)
     if not isinstance(record, dict):
-        return "unapproved"
+        return "unapproved", None
     if record.get("hash") == digest:
-        return "trusted"
-    return "tampered"
+        verdict = str(record.get("verdict", "PASS")).strip().upper()
+        return ("trusted" if verdict == "PASS" else "failed"), record
+    return "tampered", record
+
+
+def trust_verdict(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> str:
+    """Classify one skill against its trust-domain store (see trust_record)."""
+    verdict, _record = trust_record(skill_path, skill_name, builtin_dir=builtin_dir, custom_dir=custom_dir)
+    return verdict
 
 
 def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_dir=None):
@@ -270,7 +290,14 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
     the catalog and make the harness unusable, so the gate degrades to "lint"
     for that scan and says so (declared skills still get a triggered
     skill_lint that drops them on FAIL). Once any store exists, enforcement
-    is full. Tampered skills are blocked in every non-off mode.
+    is full.
+
+    Verdict handling: a recorded FAIL (hash matches a FAIL verdict) is
+    blocked in every non-off mode with the stored reasoning — fail fast, no
+    re-review until the content changes. Tampered skills are blocked in every
+    non-off mode EXCEPT "lint", where they stay catalog-visible so declaring
+    them triggers skill_lint (PASS re-approves the changed content, FAIL
+    records the verdict and drops it).
     """
     if mode not in TRUST_MODES:
         mode = DEFAULT_TRUST_MODE
@@ -308,11 +335,18 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
                 "blocked (shipped skills must be self-contained)"
             )
             continue
-        verdict = trust_verdict(target, skill.name, builtin_dir=builtin_dir, custom_dir=custom_dir)
+        verdict, record = trust_record(target, skill.name, builtin_dir=builtin_dir, custom_dir=custom_dir)
         if verdict == "trusted":
             kept.append(skill)
+        elif verdict == "failed":
+            reason = str((record or {}).get("reasoning", "") or "no reason recorded")
+            notes.append(f"[trust] '{skill.name}' content previously failed `skill_lint` ({reason}); blocked — edit the skill to trigger a re-review")
         elif verdict == "tampered":
-            notes.append(f"[trust] '{skill.name}' content hash differs from its approved record (tampered); blocked")
+            if mode == "lint":
+                notes.append(f"[trust] '{skill.name}' content hash differs from its approved record (tampered); allowed pending triggered `skill_lint` (a PASS verdict re-approves it, a FAIL drops it on declare)")
+                kept.append(skill)
+            else:
+                notes.append(f"[trust] '{skill.name}' content hash differs from its approved record (tampered); blocked")
         elif verdict == "unreadable":
             notes.append(f"[trust] '{skill.name}' content is unreadable; blocked")
         else:  # unapproved

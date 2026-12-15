@@ -122,13 +122,20 @@ The pipeline rides existing evaluator/hook machinery:
   - **Audit** — every outcome (PASS *and* FAIL) is appended to a durable review log,
     the persistent report of a review (the terminal print is ephemeral). See the audit
     trail below.
-  - **Record** — only a `PASS` verdict is hashed and written to the store of the skill's
-    trust domain. The skill file is never mutated — the verdict is bound to the hash by
-    being recorded together. A `FAIL` leaves the stores untouched (nothing to trust).
+  - **Record** — the verdict (`PASS` *or* `FAIL`) is hashed and written to the store of
+    the skill's trust domain. The skill file is never mutated — the verdict is bound to
+    the hash by being recorded together. A `FAIL` record carries the reasoning so the
+    trust gate fails fast on repeat declarations of the same failing content.
 
 At runtime the **trust gate** checks each catalog entry against its store:
 
-- **Tampered** (hash differs from an approved record) → always blocked (every mode except `off`).
+- **Failed** (hash matches a recorded `FAIL` verdict) → blocked in every non-`off` mode
+  with the stored reasoning; the review is *not* re-run while the content hash matches
+  (fail fast). Editing the skill changes the hash and re-opens review.
+- **Tampered** (hash differs from a record):
+  - `enforce` / `warn` → blocked.
+  - `lint` → kept in the catalog, but declaring it triggers `skill_lint`: `PASS`
+    re-approves the changed content; `FAIL` records the verdict and drops it (below).
 - **Unapproved** (no record):
   - `enforce` (default) → blocked from the catalog.
   - `warn` → noted (`not yet reviewed; allowed (advisory)`) and kept.
@@ -137,12 +144,15 @@ At runtime the **trust gate** checks each catalog entry against its store:
 - The gate degrades to `lint` while *no* review store exists yet (a fresh checkout),
   and fails open with a console note if it ever errors.
 
-**Triggered review** (all modes): when a declaration names a catalog-visible skill that
-is not yet trusted, `skill_lint` runs for it right after the declaration and `skill_hash`
-records a PASS as usual. In `warn` mode (and while bootstrapped in `lint` mode before any
-store exists) a FAIL only prints a note; in `lint` mode a FAIL drops the name from the
-live `<skillset>` block for that turn (console note + `SKILL_LINT_DROPPED` journal event).
-The raw declaration span is left intact as the faithful record of what was declared.
+**Triggered review** (all modes): when a declaration names a catalog-visible skill whose
+content is not trusted, `skill_lint` runs for it right after the declaration and
+`skill_hash` records the verdict (PASS or FAIL) as usual. Content matching a recorded
+FAIL verdict fails fast with the stored reason instead of re-running. In `warn` mode (and
+while bootstrapped in `lint` mode before any store exists) a FAIL only prints a note; in
+`lint` mode a FAIL drops the name from the live `<skillset>` block for that turn
+(console note + `SKILL_LINT_DROPPED` journal event) and the FAIL record makes later
+declarations of the same content fail fast. The raw declaration span is left intact as
+the faithful record of what was declared.
 
 Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"lint"` | `"off"`.
 
@@ -161,7 +171,7 @@ Two protections keep the hash meaningful:
 
 ## Reviewing & validating skills
 
-Review a skill (audits the verdict; writes a trust record on PASS):
+Review a skill (audits the verdict; writes a trust record for the verdict):
 
 ```bash
 "$PY" ask.py -e skill_lint /path/to/skill.md
@@ -170,8 +180,9 @@ Review a skill (audits the verdict; writes a trust record on PASS):
 Every review outcome — pass or fail — is appended to an audit trail at
 `~/.local/share/ask/skill_reviews/audit.jsonl` (timestamp, skill path, status, verdict
 reasoning, and the content hash). This is the durable record of what was reviewed and
-decided; the trust store remains the source of truth for *approved* content only. Skill
-reviews log here, separate from the `security_watcher` audit log.
+decided; the trust store is the source of truth for *verdicts* (PASS records approve,
+FAIL records fail-fast). Skill reviews log here, separate from the `security_watcher`
+audit log.
 
 Validate shipped skills at build time — integrity only, never re-running the LLM review
 (mirrors `generate_docs.py --check`):

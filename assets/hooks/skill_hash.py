@@ -10,9 +10,12 @@ Two responsibilities, both post-review side effects:
      security_watcher's audit trail. This is the persistent "report" of a
      review; the terminal print is ephemeral. Skill reviews get their own
      log so they never mix with the security audit.
-  2. RECORD — only a PASS verdict is hashed and written to the skill's
-     trust-domain review store (developer content → developer store,
-     everything else → user store; the two are never mixed).
+  2. RECORD — the verdict (PASS or FAIL) is hashed and written to the
+     skill's trust-domain review store (developer content → developer store,
+     everything else → user store; the two are never mixed). A FAIL record
+     carries the reasoning so the trust gate can fail fast on repeat
+     declarations of the same failing content instead of re-running review;
+     editing the content changes the hash and re-opens review.
 
 The skill file is never mutated; the verdict is bound to the content hash by
 being recorded together. Audit logging and recording are both best-effort:
@@ -70,9 +73,11 @@ async def skill_hash_handler(ctx, eval_name: str, input_data: dict, result):
     if skill_path:
         _audit(ctx, skill_path, result)
 
-    # 2. RECORD: only PASS verdicts produce a trust record (§5). FAIL/other
-    #    outcomes leave the stores untouched — nothing to trust.
-    if getattr(result, "status", None) != "PASS":
+    # 2. RECORD the verdict (PASS or FAIL; other outcomes leave stores
+    #    untouched). A FAIL record binds the reasoning to the content hash so
+    #    the trust gate fails fast on repeat declarations of the same content.
+    status = str(getattr(result, "status", "") or "").strip().upper()
+    if status not in ("PASS", "FAIL"):
         return
     if not skill_path:
         return
@@ -80,7 +85,11 @@ async def skill_hash_handler(ctx, eval_name: str, input_data: dict, result):
     try:
         builtin_dir = (input_data or {}).get("builtin_dir")
         custom_dir = (input_data or {}).get("custom_dir")
-        name, record = make_record(skill_path)
+        name, record = make_record(
+            skill_path,
+            verdict=status,
+            reasoning=str(getattr(result, "reasoning", "") or ""),
+        )
         store = resolve_store(skill_path, builtin_dir=builtin_dir, custom_dir=custom_dir)
         write_record(store, name, record)
     except Exception as exc:
@@ -91,12 +100,20 @@ async def skill_hash_handler(ctx, eval_name: str, input_data: dict, result):
     journal = getattr(getattr(ctx, "journal", None), "record", None)
     if journal:
         try:
-            journal("SKILL_APPROVED", {
-                "name": name,
-                "hash": record["hash"],
-                "store": str(store),
-                "version": record.get("version", ""),
-            })
+            if status == "PASS":
+                journal("SKILL_APPROVED", {
+                    "name": name,
+                    "hash": record["hash"],
+                    "store": str(store),
+                    "version": record.get("version", ""),
+                })
+            else:
+                journal("SKILL_REVIEW_FAILED", {
+                    "name": name,
+                    "hash": record["hash"],
+                    "store": str(store),
+                    "reasoning": record.get("reasoning", ""),
+                })
         except Exception:
             pass
 

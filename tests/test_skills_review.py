@@ -380,12 +380,16 @@ class SeparationRuleTests(ReviewFixture):
         self.assertNotEqual(user_records["shared"]["hash"], content_hash(dev_path))
         self.assertFalse(self.dev_store().exists(), "developer store must not gain user records")
 
-    def test_fail_verdict_records_nothing(self):
+    def test_fail_verdict_is_recorded_with_reasoning(self):
         path = self.write(self.builtin, "alpha")
         ctx = self.make_ctx()
         result, _ = self.review(ctx, path, passed=False)
         self.assertEqual(result.status, "FAIL")
-        self.assertFalse(self.dev_store().exists())
+        dev = load_records(self.dev_store())
+        self.assertIn("alpha", dev)
+        self.assertEqual(dev["alpha"]["verdict"], "FAIL")
+        self.assertEqual(dev["alpha"]["hash"], content_hash(path))
+        self.assertIn("stubbed verdict", dev["alpha"]["reasoning"])
         self.assertFalse(self.user_store().exists())
 
     def test_re_review_after_edit_replaces_record(self):
@@ -426,9 +430,11 @@ class EvaluatorResilienceTests(ReviewFixture):
             "builtin_dir": str(self.builtin),
             "custom_dir": str(self.custom),
         }
-        # FAIL verdict: the hook fires but must record nothing.
+        # FAIL verdict: the hook fires and records the FAIL (with reasoning).
         asyncio.run(skill_hash_handler(ctx, "skill_lint", input_data, EvalResult(status="FAIL", reasoning="nope")))
-        self.assertFalse(self.user_store().exists())
+        rec = load_records(self.user_store())["gate"]
+        self.assertEqual(rec["verdict"], "FAIL")
+        self.assertEqual(rec["reasoning"], "nope")
         # PASS verdict: recorded, with a journal event.
         asyncio.run(skill_hash_handler(ctx, "skill_lint", input_data, EvalResult(status="PASS", reasoning="ok")))
         self.assertIn("gate", load_records(self.user_store()))
@@ -475,7 +481,7 @@ class SkillAuditLogTests(ReviewFixture):
         # and the trust record was written too (PASS path)
         self.assertIn("good", load_records(self.user_store()))
 
-    def test_fail_outcome_is_audited_but_not_recorded(self):
+    def test_fail_outcome_is_audited_and_recorded(self):
         skill = self.write(self.custom, "bad")
         ctx = self.make_ctx()
         result, _ = self.review(ctx, skill, passed=False)
@@ -486,8 +492,10 @@ class SkillAuditLogTests(ReviewFixture):
         self.assertEqual(e["status"], "FAIL")
         self.assertTrue(e["decision"].endswith("F"))
         self.assertEqual(e["hash"], content_hash(skill))
-        # FAIL writes NO trust record — but the audit line exists
-        self.assertFalse(self.user_store().exists())
+        # FAIL writes a FAIL trust record (fail-fast) — audit line + record
+        rec = load_records(self.user_store())["bad"]
+        self.assertEqual(rec["verdict"], "FAIL")
+        self.assertEqual(rec["hash"], content_hash(skill))
 
     def test_audit_log_appends_across_reviews(self):
         ctx = self.make_ctx()
@@ -532,7 +540,8 @@ class ReviewCoveragePolicyTests(ReviewFixture):
         self.assertEqual(result.status, "FAIL")
         self.assertIn("end-of-file marker", result.reasoning)
         self.assertEqual(calls, [], "no LLM call for a marker-less skill")
-        self.assertFalse(self.user_store().exists())
+        rec = load_records(self.user_store())["nomarker"]
+        self.assertEqual(rec["verdict"], "FAIL")  # fail-fast record, not a PASS
 
     def test_marker_must_be_the_final_line(self):
         # Content AFTER the marker means the file was not properly terminated.
@@ -559,7 +568,8 @@ class ReviewCoveragePolicyTests(ReviewFixture):
         self.assertEqual(result.status, "FAIL")
         self.assertIn("review limit", result.reasoning)
         self.assertEqual(calls, [], "no LLM call for an over-cap skill")
-        self.assertFalse(self.user_store().exists())
+        rec = load_records(self.user_store())["huge"]
+        self.assertEqual(rec["verdict"], "FAIL")  # fail-fast record, not a PASS
 
     def test_complete_small_skill_reaches_the_llm(self):
         path = self.write(self.custom, "small")  # fixture ends with the marker
