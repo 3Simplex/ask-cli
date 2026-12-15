@@ -55,7 +55,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from assets.core.blocks import ContentBlock
 from assets.core.registry import ask_extension
 from assets.core.skill_review import DEFAULT_TRUST_MODE, TRUST_MODES, apply_trust_gate, trust_verdict
-from assets.core.skills import ScanResult, scan_skills
+from assets.core.skills import ScanResult, console_note, scan_skills
 from assets.extensions.base import BaseExtension
 
 _OPEN_TAG = "<skillset>"
@@ -175,13 +175,15 @@ def _load_body(skill, agent=None) -> Tuple[str, Optional[str]]:
     return body, None
 
 
-def _console_note(message: str) -> None:
-    """Best-effort console note; display problems must never fail a turn."""
-    try:
-        from rich.console import Console
-        Console().print(f"[yellow]skills:[/yellow] {message}")
-    except Exception:
-        pass
+def _console_note(message: str, *, once: bool = False) -> None:
+    """Best-effort console note; display problems must never fail a turn.
+
+    Routed through core.skills.console_note (the subsystem's single chokepoint:
+    quiet gate + once-dedup registry). Pass once=True for conditions that
+    recur on every scan/call (invalid config, persistent scan/gate failures)
+    so they surface once per process instead of once per turn.
+    """
+    console_note("[yellow]skills:[/yellow]", message, once=once)
 
 
 def _skillset_spinner_suffix(internal_msgs) -> str:
@@ -232,7 +234,7 @@ class SkillsExtension(BaseExtension):
         """Coerce the "trust" config entry; invalid values fall back to enforce."""
         raw = str(self.config.get("trust", DEFAULT_TRUST_MODE)).strip().lower()
         if raw not in TRUST_MODES:
-            _console_note(f"config 'trust'='{raw}' invalid; using '{DEFAULT_TRUST_MODE}'")
+            _console_note(f"config 'trust'='{raw}' invalid; using '{DEFAULT_TRUST_MODE}'", once=True)
             return DEFAULT_TRUST_MODE
         return raw
 
@@ -270,6 +272,18 @@ class SkillsExtension(BaseExtension):
         """
         builtin = self.config.get("builtin_dir")
         custom = self.config.get("custom_dir")
+        # Blocked-name notification registry (lives on the agent object, like
+        # the catalog cache: extensions are re-instantiated every call).
+        # _catalog runs a FRESH scan on every call -- several times per turn
+        # (prompt build, body sync, declaration handling) -- so console-
+        # notifying every blocked skill on every scan repeated identical
+        # yellow lines forever. Each blocked name is announced the first
+        # time it appears; the authoritative per-turn view stays the trust
+        # notes injected into the system prompt.
+        notified = getattr(agent, "_skills_blocked_notified", None)
+        if not isinstance(notified, set):
+            notified = set()
+            agent._skills_blocked_notified = notified
         error = None
         result = None
         try:
@@ -279,7 +293,7 @@ class SkillsExtension(BaseExtension):
             )
         except Exception as exc:  # degrade with a note, never raise into the loop
             error = str(exc)
-            _console_note(f"catalog scan failed: {error}")
+            _console_note(f"catalog scan failed: {error}", once=True)
         if result is not None:
             try:
                 pre_names = {s.name for s in result.skills}
@@ -293,10 +307,14 @@ class SkillsExtension(BaseExtension):
                 result.notes.extend(gate_notes)
                 # High-signal only: console-notify BLOCKED skills (tamper or
                 # unapproved-under-enforce); advisory notes stay catalog-only.
-                for blocked in sorted(pre_names - {s.name for s in kept}):
+                # Newly blocked names only -- a persistently blocked skill is
+                # announced once, not on every scan.
+                blocked_now = pre_names - {s.name for s in kept}
+                for blocked in sorted(blocked_now - notified):
                     _console_note(f"'{blocked}' is blocked by the trust gate; see the skills catalog trust notes")
+                notified.update(blocked_now)
             except Exception as exc:  # a gate crash must never fail a run: fail OPEN
-                _console_note(f"trust gate failed open (catalog unfiltered): {exc}")
+                _console_note(f"trust gate failed open (catalog unfiltered): {exc}", once=True)
         if result is not None:
             wl_result, wl_declarable, wl_notes = self._apply_whitelist(result)
             if wl_result is not None:
@@ -365,7 +383,7 @@ class SkillsExtension(BaseExtension):
     def _whitelist_mode(self) -> str:
         raw = str(self.config.get("whitelist_mode", _DEFAULT_WHITELIST_MODE)).strip().lower()
         if raw not in _WHITELIST_MODES:
-            _console_note(f"config 'whitelist_mode'='{raw}' invalid; using '{_DEFAULT_WHITELIST_MODE}'")
+            _console_note(f"config 'whitelist_mode'='{raw}' invalid; using '{_DEFAULT_WHITELIST_MODE}'", once=True)
             return _DEFAULT_WHITELIST_MODE
         return raw
 
@@ -382,7 +400,7 @@ class SkillsExtension(BaseExtension):
         if raw is None:
             return None, None, []
         if not isinstance(raw, list) or not all(isinstance(e, str) and e.strip() for e in raw):
-            _console_note("config 'whitelist' must be a list of names/paths; ignoring")
+            _console_note("config 'whitelist' must be a list of names/paths; ignoring", once=True)
             return None, None, []
         mode = self._whitelist_mode()
         allow: set = set()

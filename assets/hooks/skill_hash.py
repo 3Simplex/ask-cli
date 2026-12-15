@@ -119,8 +119,6 @@ async def skill_hash_handler(ctx, eval_name: str, input_data: dict, result):
 
 
 def _note(message: str) -> None:
-    try:
-        from rich.console import Console
-        Console().print(f"[dim yellow]⚠ skill-hash:[/dim yellow] {message}")
-    except Exception:
-        pass
+    """Console note via the shared skills chokepoint (see core.skills.console_note)."""
+    from assets.core.skills import console_note
+    console_note("[dim yellow]⚠ skill-hash:[/dim yellow]", message)

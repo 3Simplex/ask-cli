@@ -30,6 +30,50 @@ from typing import Dict, List, Optional, Tuple
 
 from . import defaults
 
+# --- console notes ---
+
+# Shared, best-effort console note for the skills subsystem (scanner, trust
+# gate, review records, extensions). Skills-system diagnostics previously each
+# grew their own print helper, and because catalog scans run several times per
+# turn (prompt build, body sync, declaration handling) per-scan prints repeated
+# identical yellow lines forever. Routing every note through here gives the
+# subsystem ONE chokepoint with:
+#   - once=True: a module-level registry so an identical (prefix, message)
+#     pair is emitted at most once per process (recurring config errors,
+#     corrupt stores, persistent scan failures);
+#   - _note_sink: a test seam; when set it receives (prefix, message) instead
+#     of printing;
+#   - ASK_SKILLS_CONSOLE=quiet: suppresses all skills-system console notes
+#     (the same information is still injected into the model's system prompt
+#     as trust/scan/whitelist notes).
+# Display problems must never fail a turn, so this swallows its own errors.
+
+_console_emitted: set = set()
+_note_sink = None
+
+
+def console_note(prefix: str, message: str, *, once: bool = False) -> None:
+    """Best-effort console note; ``prefix`` carries the rich markup label.
+
+    once=True additionally dedupes identical (prefix, message) pairs for the
+    lifetime of the process. ASK_SKILLS_CONSOLE=quiet suppresses the print.
+    """
+    if os.environ.get("ASK_SKILLS_CONSOLE", "").strip().lower() == "quiet":
+        return
+    if once:
+        key = (prefix, message)
+        if key in _console_emitted:
+            return
+        _console_emitted.add(key)
+    try:
+        if _note_sink is not None:
+            _note_sink(prefix, message)
+            return
+        from rich.console import Console
+        Console().print(f"{prefix} {message}")
+    except Exception:
+        pass
+
 # --- frontmatter ---
 
 REQUIRED_FIELDS = ("name", "description", "version")

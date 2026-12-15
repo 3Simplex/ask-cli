@@ -362,8 +362,11 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
 
 
 def _note(message: str) -> None:
-    try:
-        from rich.console import Console
-        Console().print(f"[yellow]skill-review:[/yellow] {message}")
-    except Exception:
-        pass
+    """Console note via the shared skills chokepoint.
+
+    load_records is consulted once per skill per scan, so a persistently
+    broken store must be noted once per process, not on every look-up:
+    route through console_note with once=True.
+    """
+    from assets.core.skills import console_note
+    console_note("[yellow]skill-review:[/yellow]", message, once=True)
