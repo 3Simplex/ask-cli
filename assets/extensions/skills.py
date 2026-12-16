@@ -391,8 +391,11 @@ class SkillsExtension(BaseExtension):
         """Narrow the catalog to a whitelist. Returns (filtered|None, declarable|None, notes).
 
         Entries are skill names or directory paths (catalog skills under the
-        dir are matched at any depth). Absent/empty → no filtering. Unknown
-        names noted and skipped. "hide" drops the rest entirely; "visible"
+        dir are matched at any depth). An ABSENT or EMPTY whitelist → no
+        filtering. A NON-EMPTY whitelist that matches nothing is an allow-list
+        that permits nothing: it DENIES every skill (fail CLOSED), in both
+        "hide" and "visible" modes — never the unfiltered catalog. Unknown
+        names are noted and skipped. "hide" drops the rest entirely; "visible"
         keeps them in the catalog but NOT declarable.
         Trust-gate filtering runs BEFORE this.
         """
@@ -408,11 +411,30 @@ class SkillsExtension(BaseExtension):
         for entry in _dedupe([e.strip() for e in raw]):
             if not self._expand_whitelist_entry(entry, result.skills, allow):
                 notes.append(f"[whitelist] '{entry}' matched no skills (skipped)")
-        if not allow:
+                # User-facing wire: the miss is otherwise MODEL-ONLY (catalog
+                # note), so a typo'd name silently yielded an empty/short
+                # catalog with no console signal. Announce once per process
+                # (same dedupe registry as config-error/blocked-skill notes).
+                # A miss skips ONLY its own entry: other entries still match
+                # and are listed as usual (partial match never closes the
+                # catalog; only an all-miss whitelist denies everything).
+                _console_note(
+                    f"whitelist entry '{entry}' matched no skills "
+                    "(typo, or the skill is missing/blocked/invalid); "
+                    "matched entries are unaffected",
+                    once=True,
+                )
+        # An EMPTY configured list is the documented "no filtering" case.
+        # (An absent list already returned above; malformed lists returned too.)
+        if not raw:
             return None, None, notes
+        # From here a NON-EMPTY whitelist was configured. If nothing matched,
+        # that allow-list permits nothing: fall through to deny everything
+        # rather than failing open to the unfiltered catalog.
         if mode == "visible":
             vis = sorted(s.name for s in result.skills if s.name not in allow)
-            notes.append("[whitelist] " + ", ".join(vis) + " shown but not declarable")
+            if vis:
+                notes.append("[whitelist] " + ", ".join(vis) + " shown but not declarable")
             return None, allow, notes
         kept = [s for s in result.skills if s.name in allow]
         return ScanResult(skills=kept, notes=list(result.notes)), None, notes

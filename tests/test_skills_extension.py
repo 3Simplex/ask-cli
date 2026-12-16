@@ -612,6 +612,101 @@ class WhitelistTests(FixtureMixin):
         self.assertIn("`alpha`", out)
         self.assertNotIn("`beta`", out)
 
+    # --- regression: a NON-EMPTY whitelist that matches nothing must DENY all ---
+
+    def test_nonempty_whitelist_matching_nothing_denies_all_hide(self):
+        # Regression (fail-open bug): a whitelist with entries that match no
+        # catalog skill must deny EVERY skill, not fall through to the
+        # unfiltered catalog. hide mode: catalog becomes empty.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(
+            extra_ext={"whitelist": ["nonexistent1", "nonexistent2"]})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertNotIn("`alpha`", out)
+        self.assertNotIn("`beta`", out)
+        # the per-entry miss notes are still surfaced
+        self.assertIn("'nonexistent1' matched no skills", out)
+        # and declaring a real skill is rejected (deny-all, fail CLOSED)
+        msg = {"id": "ast_1", "role": "assistant", "content": "<skillset>alpha</skillset>"}
+        for e in agent.get_active_extensions():
+            e.on_assistant_message(msg, agent)
+        span = [b for b in msg.get("blocks", []) if b["type"] == "skillset"][0]
+        self.assertEqual(span["skill_names"], [])
+
+    def test_nonempty_whitelist_matching_nothing_blocks_declarations_visible(self):
+        # Same fail-closed guarantee in "visible" mode: the catalog still
+        # renders, but a non-empty whitelist that matched nothing leaves an
+        # EMPTY declarable set, so every <skillset> declaration is rejected.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(
+            extra_ext={"whitelist": ["nonexistent"], "whitelist_mode": "visible"})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)  # visible mode keeps the catalog
+        self.assertIn("`beta`", out)
+        msg = {"id": "ast_1", "role": "assistant", "content": "<skillset>alpha, beta</skillset>"}
+        for e in agent.get_active_extensions():
+            e.on_assistant_message(msg, agent)
+        span = [b for b in msg.get("blocks", []) if b["type"] == "skillset"][0]
+        self.assertEqual(span["skill_names"], [])  # nothing declarable
+
+    def test_partial_whitelist_lists_matched_skills_despite_typo(self):
+        # User contract: ONE typo/missing entry must NOT close the catalog.
+        # The matched entry still lists; only the miss is skipped (noted).
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(extra_ext={"whitelist": ["alpha", "typo-name"]})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)               # matched entry still listed
+        self.assertNotIn("`beta`", out)             # not whitelisted -> hidden
+        self.assertIn("'typo-name' matched no skills", out)  # miss noted to model
+        # and alpha remains declarable
+        msg = {"id": "ast_1", "role": "assistant", "content": "<skillset>alpha</skillset>"}
+        for e in agent.get_active_extensions():
+            e.on_assistant_message(msg, agent)
+        span = [b for b in msg.get("blocks", []) if b["type"] == "skillset"][0]
+        self.assertEqual(span["skill_names"], ["alpha"])
+
+    def test_unmatched_whitelist_entry_notifies_console_once(self):
+        # User-facing wire: the miss must reach the CONSOLE (not just the
+        # model's catalog note), exactly once per process via the shared
+        # once-dedupe registry (core.skills._console_emitted).
+        from assets.core import skills as core_skills
+        original_sink = core_skills._note_sink
+        original_emitted = set(core_skills._console_emitted)
+        messages = []
+        core_skills._note_sink = lambda prefix, message: messages.append((prefix, message))
+        core_skills._console_emitted.clear()
+        self.addCleanup(setattr, core_skills, "_note_sink", original_sink)
+        self.addCleanup(core_skills._console_emitted.clear)
+        self.addCleanup(core_skills._console_emitted.update, original_emitted)
+
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent(extra_ext={"whitelist": ["alpha", "typo-name"]})
+        ext = _skills_ext(agent)
+        # Several prompt builds (as happen per turn) must still yield ONE note.
+        for _ in range(3):
+            ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        wl_console = [m for (_p, m) in messages if "typo-name" in m]
+        self.assertEqual(len(wl_console), 1, messages)
+        self.assertIn("matched no skills", wl_console[0])
+        self.assertIn("matched entries are unaffected", wl_console[0])
+
+    def test_empty_whitelist_still_means_no_filtering_after_fix(self):
+        # Guard the documented distinction: an EMPTY list [] is "no filtering"
+        # (not deny-all). The fail-closed change must NOT regress this.
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        agent = self.make_agent(extra_ext={"whitelist": []})
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("`beta`", out)
+
 
 if __name__ == "__main__":
     unittest.main()
