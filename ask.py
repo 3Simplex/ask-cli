@@ -191,6 +191,9 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
                 call_next = _wrapped
 
             ret_msg = await call_next(tc_args)
+            ret_msg.setdefault("role", "tool")
+            ret_msg.setdefault("tool_call_id", tc['id'])
+            ret_msg.setdefault("name", name)
             ext_ttl = ret_msg.pop("_extension_ttl", None)
             effective_ttl = (
                 agent.ttl_override(name, extension_ttl=ext_ttl)
@@ -882,8 +885,6 @@ async def main():
         agent.sync_context_snapshots(internal_msgs, fresh_ctx)
         for ext in agent.get_active_extensions():
             ext.sync_history(internal_msgs, agent)
-        from assets.extensions.skills import _skillset_spinner_suffix
-        skillset_suffix = _skillset_spinner_suffix(internal_msgs)
 
         # Proactively measure tokens after syncing context snapshots
         if ctx.config.get("model"):
@@ -905,7 +906,7 @@ async def main():
             driver = getattr(ctx, "driver", None)
             endpoint_path = driver.endpoint_path() if (driver and hasattr(driver, "endpoint_path")) else "/chat/completions"
 
-            with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...{skillset_suffix}", style="cyan"), transient=True) as live:
+            with Live(Spinner("dots", text=f"Thinking [{agent.state_name.upper()}]...", style="cyan"), transient=True) as live:
                 ctx._active_live = live
                 # --- API EXECUTION WITH RETRY ON WARMUP ---
                 max_retries = 30

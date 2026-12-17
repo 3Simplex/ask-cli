@@ -347,27 +347,17 @@ class DefaultsAndResolution(unittest.TestCase):
 
 
 class ShippedExamples(unittest.TestCase):
-    """The example skills shipped in assets/skills/ must scan clean."""
+    """The skills shipped in assets/skills/ must scan clean."""
 
     def test_examples_scan_valid(self):
         skills_dir = Path(__file__).resolve().parent.parent / "assets" / "skills"
         res = scan_skills(builtin_dir=skills_dir, custom_dir=skills_dir / "__no_custom__")
         self.assertEqual(res.notes, [])
-        self.assertEqual([s.name for s in res.skills], ["nixos-generation", "python-interpreter"])
-        by_name = {s.name: s for s in res.skills}
-        single = by_name["python-interpreter"]
-        self.assertFalse(single.is_folder)
-        self.assertEqual(single.path, skills_dir / "python-interpreter.md")
-        folder = by_name["nixos-generation"]
-        self.assertTrue(folder.is_folder)
-        self.assertEqual(folder.root, skills_dir / "nixos-generation")
-        self.assertTrue((folder.root / "references" / "rollback.md").is_file())
-        self.assertTrue((folder.root / "references" / "gc.md").is_file())
-        self.assertTrue((folder.root / "scripts" / "list-generations.sh").is_file())
-        # every shipped example carries the attribution fields
-        for s in res.skills:
-            self.assertEqual(s.author, "Clayton W.")
-            self.assertEqual(s.license, "MIT")
+        # The placeholder skills were removed pending the finished feature;
+        # the directory ships empty. When a real skill lands here, extend
+        # this test to assert its scan shape (single-file vs folder, root
+        # paths, attribution fields).
+        self.assertEqual([s.name for s in res.skills], [])
 
 
 if __name__ == "__main__":

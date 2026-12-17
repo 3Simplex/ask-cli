@@ -54,6 +54,6 @@ and decorate with `@ask_extension(name=..., description=...)`.
 | --- | --- |
 | scope_to_states | Adds optional scope_to_states parameter to targeted tools so outputs are deferred outside listed states. |
 | scratch | Ephemeral <scratch>...</scratch> working memory scoped to the current state and hidden from user output. |
-| skills | Injects the skill catalog into the system prompt and parses <skillset> declarations with a turn-based TTL. |
+| skills | Injects the skill catalog into the system prompt and gates skill:// reads and script runs via per-file trust records. |
 | ttl | Adds optional ttl parameter to targeted tools so outputs expire after N turns. |
 <!-- END GENERATED -->

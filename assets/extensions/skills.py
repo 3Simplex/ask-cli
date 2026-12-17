@@ -1,131 +1,53 @@
-"""Skills extension: catalog injection + <skillset> declaration handling (slice 2).
+"""Skills tool extension: catalog injection + gated `skill://` access on `read` and `run`.
 
-Design: .scratch/skills-design.md — §6 (catalog & discovery), §7 (activation
-loop), §9 (declaration TTL). Slice 2 covers catalog injection, declaration
-parsing/validation/journaling, declaration TTL via the shared block
-machinery, and console display. Skill BODY injection happens on a <skillset>
-declaration (task tier, sync_history). The "whitelist" config is an allow-list
-filter over the catalog — it never injects bodies up front.
+Exposes a concise catalog of situational skills in the system prompt and
+augments `read` and `run` as a BaseToolExtension:
+  - `read(target="skill://<name>")` loads a skill's entry file (SKILL.md or <name>.md).
+  - `read(target="skill://<name>/references/<file>")` reads a companion reference file.
+  - `run(command="skill://<name>/scripts/<script> [args...]")` executes a bundled script.
 
-Declaration lifecycle: the model ends a turn with `<skillset>name, name
-</skillset>`. ONLY a trailing span is a declaration — the span whose
-closing tag is followed by nothing but whitespace (the protocol: "end
-your reply with ..."). Spans anywhere else (prose examples, quoted
-syntax, fenced code) are inert: never split out, never journaled, never
-hidden from the user console. A trailing declaration span becomes a block
-with an integer TTL (default 3 turns, configurable via
-{"declaration_ttl": N}). The shared
-tick_turn_blocks / project_blocks_for_state machinery is already generic
-(it ticks ANY block with an int ttl and silently drops expired non-tool
-blocks), so no changes to blocks.py or ask.py were needed. Expired
-declarations leave no tombstone (design §8/§9): skill content is
-re-loadable via the catalog, so silent removal is safe here where it would
-not be for unique tool results.
-
-Caching: get_active_extensions() re-instantiates extensions on every call,
-so any cache lives on the agent object. The catalog cache keeps the returned
-ScanResult OBJECT stable across turns with identical content (fingerprint
-compare), preserving prompt-prefix stability — but a fresh scan runs every
-call, so mid-session installs, approvals, and removals surface on the next
-turn without a state transition (revised design: the original state-keyed
-cache hid mid-session changes until a transition).
-
-Slice 5 adds the RUNTIME TRUST GATE (design §11): after each scan, catalog
-entries are checked against their trust-domain review stores (skill_review.
-apply_trust_gate). Tampered content (hash differs from an approved record)
-is always blocked; unapproved skills are blocked in "enforce" mode (the
-default — "block by default for unhashed skills"), noted-and-allowed in
-"warn" mode, and noted-and-allowed-in-lint mode in "lint" mode, where the
-triggered skill_lint review at declaration time is enforceable: a FAIL
-verdict drops the declared skill for that turn. The gate degrades to "lint"
-while NO review stores exist yet (bootstrap), and it fails OPEN with a
-console note if it ever crashes — consistent with the harness's
-degrade-with-note philosophy. Blocked skills
-vanish from the catalog entirely, so every downstream path (catalog
-rendering, <skillset> validation, whitelist, body injection) treats them as
-unknown names by construction.
+Plain `read(<path>)` and `run(<cmd>)` remain untouched so agents (such as `dev`)
+can still inspect and edit files on disk as normal data. Each `skill://` file is
+validated at most once per content hash against its trust-domain `reviews.json`
+store (with lazy triggered `skill_lint` in `lint`/`warn` modes) and never follows
+paths outside the skill folder.
 """
 
-import re
-import uuid
-from dataclasses import asdict
+import os
+import shlex
+import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-from assets.core.blocks import ContentBlock
 from assets.core.registry import ask_extension
-from assets.core.skill_review import DEFAULT_TRUST_MODE, TRUST_MODES, apply_trust_gate, trust_verdict
-from assets.core.skills import ScanResult, console_note, scan_skills
-from assets.extensions.base import BaseExtension
+from assets.core.skill_review import (
+    DEFAULT_TRUST_MODE,
+    TRUST_MODES,
+    _resolve_developer_base,
+    _symlink_escapes,
+    apply_trust_gate,
+    record_key,
+    trust_record,
+)
+from assets.core.skills import SKILL_EOF_MARKER, ScanResult, console_note, scan_skills
+from assets.extensions.base import BaseToolExtension
 
-_OPEN_TAG = "<skillset>"
-_CLOSE_TAG = "</skillset>"
-
-
-class _TrailingSpanMatch:
-    """Duck-type replacement for re.Match returned by _trailing_span."""
-    __slots__ = ("_start", "_end", "_text", "_content")
-
-    def __init__(self, start: int, end: int, text: str, content: str):
-        self._start = start
-        self._end = end
-        self._text = text
-        self._content = content
-
-    def start(self):
-        return self._start
-
-    def end(self):
-        return self._end
-
-    def group(self, n):
-        if n == 0:
-            return self._text
-        if n == 1:
-            return self._content
-        return None
-
-    def __bool__(self):
-        return True
-
-
-def _trailing_span(text: str):
-    """Return the trailing <skillset> span, or None.
-
-    Finds the LAST <skillset> opening tag in the text (case-insensitive),
-    then the first </skillset> after it. Qualifies as a declaration only
-    when the closing tag is followed by nothing but whitespace. This
-    avoids the previous finditer approach where a stray <skillset> in
-    prose would pair with a distant </skillset>, swallowing all
-    intervening text as skill names.
-    """
-    lower = text.lower()
-    last_open = lower.rfind(_OPEN_TAG)
-    if last_open == -1:
-        return None
-    close = lower.find(_CLOSE_TAG, last_open)
-    if close == -1:
-        return None
-    end = close + len(_CLOSE_TAG)
-    if text[end:].strip():
-        return None
-    content_start = last_open + len(_OPEN_TAG)
-    content = text[content_start:close]
-    return _TrailingSpanMatch(last_open, end, text[last_open:end], content)
+_SKILL_SCHEME = "skill://"
 _DEFAULT_DECLARATION_TTL = 3
-_ACTIVE_HEADING = "### ACTIVE SKILLS (task tier — loaded for the current declaration; follow these) ###"
-
 _PROTOCOL_LINE = (
     "A skill's instructions are not active until loaded. If a task matches a "
     "skill's description, load it first, then follow it."
 )
 _WHITELIST_MODES = ("hide", "visible")
 _DEFAULT_WHITELIST_MODE = "hide"
+_SHELL_META_TOKENS = ("&&", "||", ";", "|", "`", "$(", ">", "<", "\n", "\r")
 
 
 def _declaration_ttl(config: dict) -> int:
     """Coerce the declaration_ttl config entry; anything invalid falls back to 3."""
     raw = config.get("declaration_ttl", _DEFAULT_DECLARATION_TTL)
+    if raw is None:
+        return None
     if isinstance(raw, bool) or not isinstance(raw, int) or raw < 0:
         return _DEFAULT_DECLARATION_TTL
     return raw
@@ -158,21 +80,12 @@ def _strip_frontmatter(text: str) -> str:
     return text
 
 
-def _load_body(skill, agent=None) -> Tuple[str, Optional[str]]:
-    """Read a skill's body (frontmatter stripped). Returns (body, error|None)."""
-    if not skill.path:
-        return "", "no file path"
-    try:
-        text = Path(skill.path).read_text(encoding="utf-8", errors="replace")
-    except OSError as exc:
-        return "", str(exc)
-    body = _strip_frontmatter(text).strip()
-    if agent is not None and hasattr(agent, "_truncate_provider_output"):
-        try:
-            body = agent._truncate_provider_output(body)
-        except Exception:
-            pass
-    return body, None
+def _format_entry_body(skill_name: str, raw_text: str) -> str:
+    body = _strip_frontmatter(raw_text).strip()
+    lines = body.splitlines()
+    if lines and lines[-1].strip() == SKILL_EOF_MARKER:
+        body = "\n".join(lines[:-1]).rstrip()
+    return f"=== ACTIVE SKILL: {skill_name} ===\n{body}" if body else f"=== ACTIVE SKILL: {skill_name} ==="
 
 
 def _console_note(message: str, *, once: bool = False) -> None:
@@ -186,48 +99,22 @@ def _console_note(message: str, *, once: bool = False) -> None:
     console_note("[yellow]skills:[/yellow]", message, once=once)
 
 
-def _skillset_spinner_suffix(internal_msgs) -> str:
-    """Console spinner suffix for the skills whose bodies are actually loaded.
-
-    Reflects the live skills body snapshot (what is on the wire this turn),
-    NOT the declaration tag: a declared skill whose body did not load (it
-    left the catalog, or its body is unreadable/empty) is omitted, so the
-    spinner never claims a skill is active once its body has dropped.
-    Returns e.g. " | Skillset [hf-cli, nixos-clayton]" when bodies are
-    loaded, or "" when nothing is (no empty brackets). Derived from
-    the history blocks on every call — never from an instance attribute —
-    because extensions are re-instantiated on every get_active_extensions
-    call (module docstring: any cache lives on the agent object).
-    """
-    snapshot = SkillsExtension._live_snapshot(internal_msgs or [])
-    if snapshot is None:
-        return ""
-    names = snapshot.get("loaded_names")
-    if names is None:
-        # Snapshots written before loaded_names was tracked: fall back to
-        # the declared set so a resumed session keeps showing its skillset.
-        names = snapshot.get("skill_names")
-    names = _dedupe(names or [])
-    if not names:
-        return ""
-    # The spinner text is a rich renderable: escape the brackets, or rich
-    # swallows "[hf-cli, nixos-clayton]" as a markup style tag (lowercase
-    # names match the tag pattern) and the list vanishes from the console.
-    from rich.markup import escape
-    return escape(" | Skillset [" + ", ".join(names) + "]")
-
-
 @ask_extension(
     name="skills",
-    description=(
-        "Injects the skill catalog into the system prompt and parses "
-        "<skillset> declarations with a turn-based TTL."
-    ),
+    description="Injects the skill catalog into the system prompt and gates skill:// reads and script runs via per-file trust records.",
 )
-class SkillsExtension(BaseExtension):
+class SkillsExtension(BaseToolExtension):
+
+    default_exclude = set()
+    _TARGET_TOOLS = {"read", "run"}
+
+    def applies_to_tool(self, tool_name, agent, state_cfg=None) -> bool:
+        if tool_name not in self._TARGET_TOOLS:
+            return False
+        return super().applies_to_tool(tool_name, agent, state_cfg)
 
     @property
-    def declaration_ttl(self) -> int:
+    def declaration_ttl(self) -> Optional[int]:
         return _declaration_ttl(self.config)
 
     def _trust_mode(self) -> str:
@@ -237,6 +124,24 @@ class SkillsExtension(BaseExtension):
             _console_note(f"config 'trust'='{raw}' invalid; using '{DEFAULT_TRUST_MODE}'", once=True)
             return DEFAULT_TRUST_MODE
         return raw
+
+    def _builtin_dir(self) -> Optional[Path]:
+        builtin = self.config.get("builtin_dir")
+        return Path(builtin) if isinstance(builtin, str) else None
+
+    def _custom_dir(self, agent=None) -> Optional[Path]:
+        custom = self.config.get("custom_dir")
+        if isinstance(custom, str):
+            return Path(custom)
+        ctx = getattr(agent, "ctx", None)
+        if ctx is not None:
+            ctx_dir = getattr(ctx, "custom_skills_dir", None)
+            if ctx_dir is not None:
+                return Path(ctx_dir)
+            cfg = getattr(ctx, "config", None)
+            if isinstance(cfg, dict) and isinstance(cfg.get("custom_skills_dir"), str) and cfg["custom_skills_dir"].strip():
+                return Path(os.path.expanduser(cfg["custom_skills_dir"].strip()))
+        return None
 
     # --- catalog (cached on the agent, keyed on the active state) ---
 
@@ -270,8 +175,8 @@ class SkillsExtension(BaseExtension):
         A failed scan is never cached as a hit: the next call retries instead
         of poisoning the state.
         """
-        builtin = self.config.get("builtin_dir")
-        custom = self.config.get("custom_dir")
+        builtin_dir = self._builtin_dir()
+        custom_dir = self._custom_dir(agent)
         # Blocked-name notification registry (lives on the agent object, like
         # the catalog cache: extensions are re-instantiated every call).
         # _catalog runs a FRESH scan on every call -- several times per turn
@@ -287,10 +192,7 @@ class SkillsExtension(BaseExtension):
         error = None
         result = None
         try:
-            result = scan_skills(
-                builtin_dir=Path(builtin) if isinstance(builtin, str) else None,
-                custom_dir=Path(custom) if isinstance(custom, str) else None,
-            )
+            result = scan_skills(builtin_dir=builtin_dir, custom_dir=custom_dir)
         except Exception as exc:  # degrade with a note, never raise into the loop
             error = str(exc)
             _console_note(f"catalog scan failed: {error}", once=True)
@@ -300,8 +202,8 @@ class SkillsExtension(BaseExtension):
                 kept, gate_notes = apply_trust_gate(
                     result.skills,
                     self._trust_mode(),
-                    builtin_dir=Path(builtin) if isinstance(builtin, str) else None,
-                    custom_dir=Path(custom) if isinstance(custom, str) else None,
+                    builtin_dir=builtin_dir,
+                    custom_dir=custom_dir,
                 )
                 result.skills = kept
                 result.notes.extend(gate_notes)
@@ -322,6 +224,8 @@ class SkillsExtension(BaseExtension):
             agent._skills_declarable_names = wl_declarable
             if wl_notes:
                 result.notes.extend(wl_notes)
+        else:
+            agent._skills_declarable_names = None
 
         fp = self._result_fingerprint(result) if result is not None else None
         cache = getattr(agent, "_skills_catalog_cache", None)
@@ -334,7 +238,7 @@ class SkillsExtension(BaseExtension):
     # --- system prompt injection ---
 
     def prompt_instructions(self, agent, state_cfg, tools_whitelist, interactive=False):
-        if not interactive:
+        if not interactive or not any(self.applies_to_tool(t, agent, state_cfg) for t in tools_whitelist):
             return ""
         result, error = self._catalog(agent)
         if result is None:
@@ -362,18 +266,18 @@ class SkillsExtension(BaseExtension):
         if trust_notes:
             lines.append("  Trust notes: " + "; ".join(trust_notes))
         lines.append(f"  {_PROTOCOL_LINE}")
-        lines.append(
-            f"To activate skills, end your reply with "
-            f"`<skillset>name, name</skillset>` — comma-separated names from the "
-            f"catalog above. A declaration prepares the named skills for the "
-            f"next turn: their instructions load with that turn. The "
-            f"declaration itself stays visible for {self.declaration_ttl} "
-            f"turns, but it grants the skills only for the turn immediately "
-            f"after it. Nothing carries a skill forward: if a skill is needed "
-            f"on a later turn, declare it again on each turn. Skill "
-            f"instructions are never active from memory alone — if you are "
-            f"not sure a skill is declared, declare it again or ask."
-        )
+        usage_parts = []
+        if "read" in tools_whitelist and self.applies_to_tool("read", agent, state_cfg):
+            usage_parts.append(
+                'load a skill with `read(target="skill://<name>")` and read folder references with '
+                '`read(target="skill://<name>/references/<file>")`'
+            )
+        if "run" in tools_whitelist and self.applies_to_tool("run", agent, state_cfg):
+            usage_parts.append(
+                'execute bundled scripts with `run(command="skill://<name>/scripts/<script> [args...]")`'
+            )
+        if usage_parts:
+            lines.append("  Usage: " + "; ".join(usage_parts) + ". Plain filesystem `read`/`run` remain normal data/command operations.")
         if whitelist_notes:
             lines.append("  Whitelist notes: " + "; ".join(whitelist_notes[:5]))
         if scan_notes:
@@ -434,7 +338,7 @@ class SkillsExtension(BaseExtension):
         if mode == "visible":
             vis = sorted(s.name for s in result.skills if s.name not in allow)
             if vis:
-                notes.append("[whitelist] " + ", ".join(vis) + " shown but not declarable")
+                notes.append("[whitelist] " + ", ".join(vis) + " shown but not usable")
             return None, allow, notes
         kept = [s for s in result.skills if s.name in allow]
         return ScanResult(skills=kept, notes=list(result.notes)), None, notes
@@ -466,346 +370,219 @@ class SkillsExtension(BaseExtension):
             return True
         return False
 
-    # --- declaration handling ---
+    # --- tool schema & middleware ---
 
-    def on_assistant_message(self, msg, agent):
-        try:
-            self._handle_declaration(msg, agent)
-        except Exception as exc:
-            _console_note(f"declaration handling failed: {exc}")
-
-    def _handle_declaration(self, msg, agent):
-        raw = msg.get("content") or ""
-        blocks = msg.get("blocks") if isinstance(msg.get("blocks"), list) else None
-
-        if blocks is not None:
-            # Another extension (e.g. scratch) already structured this message.
-            # Only the LAST non-empty text block can carry the trailing
-            # declaration (a declaration ends the reply); spans anywhere else
-            # are inert prose and the message is left untouched.
-            last_text_idx = None
-            for i, block in enumerate(blocks):
-                if (isinstance(block, dict) and block.get("type") == "text"
-                        and (block.get("content") or "").strip()):
-                    last_text_idx = i
-            if last_text_idx is None:
-                return
-            content = blocks[last_text_idx].get("content") or ""
-            if not _trailing_span(content):
-                return  # inert: no trailing declaration
-            blocks[last_text_idx:last_text_idx + 1] = self._split_spans(content, agent)
-            msg["blocks"] = blocks
-            return
-
-        if not raw or not _trailing_span(raw):
-            return  # inert: no trailing declaration, message untouched
-
-        msg["blocks"] = self._split_spans(raw, agent)
-
-    def _split_spans(self, text: str, agent) -> List[Dict[str, Any]]:
-        """Split text into prose plus a single trailing declaration block.
-
-        Callers verify _trailing_span(text) first; the raw span is kept as a
-        faithful record for wire replay.
-        """
-        match = _trailing_span(text)
-        if match is None:  # defensive: callers check first
-            return [asdict(ContentBlock(
-                type="text", content=text,
-                origin_state=getattr(agent, "state_name", None),
-            ))]
-
-        result, _error = self._catalog(agent)
-        catalog_names = {s.name for s in result.skills if s.valid} if result is not None else None
-        declarable = getattr(agent, "_skills_declarable_names", None)
-        check_set = declarable if declarable is not None else catalog_names
-
-        names = _dedupe(re.split(r"[,\s]+", match.group(1)))
-        if check_set is None:
-            # Catalog unavailable: accept names unvalidated rather than
-            # drop everything the model declared.
-            valid, invalid = list(names), []
-        else:
-            valid = [n for n in names if n in check_set]
-            invalid = [n for n in names if n not in check_set]
-
-        blocks: List[Dict[str, Any]] = []
-        prose = text[:match.start()]
-        if prose:
-            blocks.append(asdict(ContentBlock(
-                type="text", content=prose,
-                origin_state=getattr(agent, "state_name", None),
-            )))
-        block = asdict(ContentBlock(
-            type="skillset",
-            content=match.group(0),  # raw span: faithful record for wire replay
-            ttl=self.declaration_ttl,
-            origin_state=getattr(agent, "state_name", None),
-            extension="skills",
-            visible_to_user=False,
-        ))
-        block["skill_names"] = valid          # harness metadata; projection ignores it
-        block["declared_turn"] = getattr(agent, "_turn_count", 0)
-        blocks.append(block)
-        agent._active_skillset_block = block  # tracked for the CLI display line
-
-        ctx = getattr(agent, "ctx", None)
-        journal = getattr(ctx, "journal", None)
-        if journal:
-            journal.record("SKILL_DECLARED", {
-                "names": valid,
-                "invalid": invalid,
-                "turn": getattr(agent, "_turn_count", 0),
-                "state": getattr(agent, "state_name", None),
-            })
-        if invalid:
-            _console_note(
-                "declared name(s) "
-                f"{sorted(set(invalid))} are not in the skill catalog "
-                "and were dropped from the active set"
+    def transform_tool_schema(self, tool_name, schema, agent, state_cfg):
+        if not self.applies_to_tool(tool_name, agent, state_cfg):
+            return schema
+        props = schema.setdefault("function", {}).setdefault("parameters", {}).setdefault("properties", {})
+        if tool_name == "read" and "target" in props:
+            props["target"]["description"] = (
+                props["target"].get("description", "").rstrip(".")
+                + "; or 'skill://<name>' / 'skill://<name>/references/<file>' to load an approved skill or reference."
             )
-        return blocks
+        elif tool_name == "run" and "command" in props:
+            props["command"]["description"] = (
+                props["command"].get("description", "").rstrip(".")
+                + "; or 'skill://<name>/scripts/<script> [args...]' to run a bundled skill script (no shell chaining)."
+            )
+        return schema
 
-    async def on_assistant_message_async(self, msg, agent):
-        """Async post-processor: triggered review for declared untrusted skills.
+    def _resolve_skill_target(self, uri: str, agent, require_folder_file: bool = False) -> Tuple[Optional[Any], Optional[Path], Optional[str]]:
+        spec = uri[len(_SKILL_SCHEME):].strip("/")
+        if not spec:
+            return None, None, "Error: Missing skill name in 'skill://' target."
+        parts = spec.split("/", 1)
+        skill_name = parts[0]
+        rel_path = parts[1] if len(parts) > 1 else ""
 
-        Runs skill_lint (skill_hash records PASS) for each declared name that
-        is catalog-visible but not yet trusted. Advisory modes (warn) keep
-        the declaration regardless of the verdict; enforce mode never reaches
-        here (unapproved skills were already blocked from the catalog); in
-        "lint" mode a FAIL verdict drops the declared name from the live
-        skillset block for this turn (see _drop_declared_skill).
-        """
-        blocks = msg.get("blocks")
-        if not isinstance(blocks, list):
-            return
-        skillset = next((b for b in blocks if b.get("type") == "skillset"), None)
-        if not skillset:
-            return
-        names = skillset.get("skill_names") or []
-        if not names:
-            return
         result, _error = self._catalog(agent)
         if result is None:
-            return
-        for name in names:
-            await self._maybe_trigger_review(name, result, agent, skillset)
+            return None, None, "Error: Skill catalog is unavailable."
+        entry = next((s for s in result.skills if s.valid and s.name == skill_name), None)
+        declarable = getattr(agent, "_skills_declarable_names", None)
+        if entry is None or (declarable is not None and skill_name not in declarable):
+            return None, None, f"Error: Skill '{skill_name}' is not available in the active skill catalog."
 
-    async def _maybe_trigger_review(self, name, result, agent, skillset=None):
-        """Run skill_lint for a declared catalog-visible unreviewed skill.
+        if not entry.is_folder:
+            if require_folder_file:
+                return None, None, f"Error: Skill '{skill_name}' is a single-file skill and has no scripts."
+            if rel_path and rel_path != entry.path.name:
+                return None, None, f"Error: Single-file skill '{skill_name}' has no companion path '{rel_path}'."
+            return entry, entry.path, None
 
-        Promote-only in advisory modes; enforceable under trust="lint"
-        (FAIL drops the declaration this turn)."""
-        entry = next((s for s in result.skills if s.name == name), None)
-        if entry is None:
-            return
-        builtin = self.config.get("builtin_dir")
-        custom = self.config.get("custom_dir")
-        target = entry.root if getattr(entry, "is_folder", False) else entry.path
-        verdict = trust_verdict(target, name, builtin_dir=Path(builtin) if isinstance(builtin, str) else None,
-                                 custom_dir=Path(custom) if isinstance(custom, str) else None)
-        if verdict == "trusted":
-            return
-        ctx = getattr(agent, "ctx", None)
-        if ctx is None or getattr(ctx, "driver", None) is None:
-            return  # nothing to review against (no model wired)
-        from assets.core.eval_runner import dispatch_evaluator
-        try:
-            res = await dispatch_evaluator(ctx, "skill_lint", {"skill_path": str(target)}, agent=agent)
-        except Exception as exc:
-            _console_note(f"triggered review for '{name}' failed: {exc}")
-            return
-        if res.status == "PASS":
-            _console_note(f"'{name}' passed triggered review and is now trusted")
-        elif self._trust_mode() == "lint":
-            self._drop_declared_skill(name, res, agent, skillset)
-        else:
-            _console_note(f"'{name}' did not pass triggered review ({res.reasoning}); stays advisory-only")
+        if not rel_path or rel_path == "SKILL.md":
+            if require_folder_file:
+                return None, None, f"Error: Specify a script path under 'skill://{skill_name}/scripts/...'."
+            return entry, entry.path, None
 
-    def _drop_declared_skill(self, name, res, agent, skillset) -> None:
-        """trust="lint" enforcement: remove one FAILED name from the live
-        skillset block. Mutates the block's harness metadata (skill_names)
-        only — its raw "content" span stays the faithful record of what the
-        agent declared (wire replay). The body snapshot for this turn is
-        reconciled away on the next sync_history pass (the latest declaration
-        no longer lists the name); a console note + journal event make the
-        drop visible and durable."""
-        if skillset is None:
-            return
-        names = skillset.get("skill_names") or []
-        if name not in names:
-            return
-        skillset["skill_names"] = [n for n in names if n != name]
-        _console_note(
-            f"'{name}' failed triggered skill_lint ({res.reasoning}); dropped from the active skillset"
+        rel = Path(rel_path)
+        if rel.is_absolute() or ".." in rel.parts:
+            return None, None, f"Error: Invalid skill companion path '{rel_path}'."
+
+        candidate = entry.root / rel
+        if not candidate.exists() or not candidate.is_file():
+            return None, None, f"Error: Skill file '{skill_name}/{rel_path}' does not exist."
+        builtin_dir = self._builtin_dir()
+        if _resolve_developer_base(entry.root, builtin_dir) is not None and _symlink_escapes(entry.root, candidate):
+            return None, None, f"Error: Skill file '{skill_name}/{rel_path}' escapes its skill directory."
+        return entry, candidate, None
+
+    async def _authorize_skill_file(self, entry, file_path: Path, agent, ctx) -> Tuple[bool, str]:
+        mode = self._trust_mode()
+        if mode == "off":
+            return True, "trust=off"
+
+        builtin_dir = self._builtin_dir()
+        custom_dir = self._custom_dir(agent)
+        key, _ = record_key(file_path, skill_root=entry.root)
+        verdict, record = trust_record(
+            file_path, key, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=entry.root
         )
-        journal = getattr(getattr(agent, "ctx", None), "journal", None)
+        if verdict == "trusted":
+            return True, "trusted"
+        if verdict == "failed":
+            reason = str((record or {}).get("reasoning", "") or "no reason recorded")
+            return False, f"'{key}' previously failed skill_lint ({reason}); edit the file to trigger re-review."
+        if verdict == "unreadable":
+            return False, f"'{key}' is unreadable."
+
+        if mode == "enforce":
+            return False, f"'{key}' has no approved review record; run `ask -e skill_lint {file_path}` to approve."
+
+        if ctx is None or getattr(ctx, "driver", None) is None:
+            if mode == "warn":
+                _console_note(f"'{key}' not yet reviewed (no model wired for lint); allowed advisory")
+                return True, "advisory"
+            return False, f"'{key}' requires skill_lint approval before use (no model wired to review it)."
+
+        from assets.core.eval_runner import dispatch_evaluator
+        eval_input: Dict[str, Any] = {"skill_path": str(file_path)}
+        if builtin_dir is not None:
+            eval_input["builtin_dir"] = str(builtin_dir)
+        if custom_dir is not None:
+            eval_input["custom_dir"] = str(custom_dir)
+        try:
+            res = await dispatch_evaluator(ctx, "skill_lint", eval_input, agent=agent)
+        except Exception as exc:
+            if mode == "warn":
+                _console_note(f"triggered review for '{key}' errored ({exc}); allowed advisory")
+                return True, "advisory"
+            return False, f"Triggered review for '{key}' failed: {exc}"
+
+        if res.status == "PASS":
+            _console_note(f"'{key}' passed triggered review and is now trusted")
+            return True, "passed"
+        if mode == "warn":
+            _console_note(f"'{key}' did not pass triggered review ({res.reasoning}); allowed advisory")
+            return True, "advisory"
+
+        journal = getattr(ctx, "journal", None)
         if journal:
             try:
                 journal.record("SKILL_LINT_DROPPED", {
-                    "name": name,
+                    "name": key,
                     "reasoning": str(getattr(res, "reasoning", "") or ""),
                     "turn": getattr(agent, "_turn_count", 0),
                     "state": getattr(agent, "state_name", None),
                 })
             except Exception:
                 pass
+        return False, f"'{key}' failed triggered skill_lint ({res.reasoning})."
 
-    # --- console display ---
+    async def wrap_tool_call(self, tool_name, args, ctx, agent, internal_msgs, call_next):
+        state_cfg = agent.dynamic_states.get(agent.state_name) or agent.states.get(agent.state_name, {})
+        if not self.applies_to_tool(tool_name, agent, state_cfg):
+            return await call_next(args)
 
-    def format_display(self, text, msg, agent):
-        text = text or ""
-        # Only the trailing declaration span is hidden from the console (the
-        # active-set line below replaces it); spans mid-prose are the agent
-        # explaining the syntax and stay visible.
-        match = _trailing_span(text)
-        cleaned = (text[:match.start()] + text[match.end():]).rstrip() if match else text
-        block = getattr(agent, "_active_skillset_block", None)
-        if isinstance(block, dict) and not block.get("expired"):
-            # Backstop against gc-frozen blocks (a gc'd declaring message stops
-            # being ticked): also require the declaration to be within the TTL
-            # window measured in turns.
-            declared_turn = block.get("declared_turn", 0)
-            if getattr(agent, "_turn_count", 0) - declared_turn <= self.declaration_ttl:
-                names = block.get("skill_names") or []
-                if names:
-                    cleaned = cleaned.rstrip() + f"\n\n*▸ activate skillset: {', '.join(names)}*"
-        return cleaned
+        journal = getattr(ctx, "journal", None)
 
-    # --- task-tier body injection (sync_history hook) ---
+        if tool_name == "read":
+            raw_target = args.get("target", args.get("path", args.get("url", "")))
+            if not (isinstance(raw_target, str) and raw_target.strip().startswith(_SKILL_SCHEME)):
+                return await call_next(args)
 
-    def sync_history(self, internal_msgs, agent):
-        """Reconcile the task-tier body snapshot with the latest live declaration.
+            entry, file_path, err = self._resolve_skill_target(raw_target.strip(), agent, require_folder_file=False)
+            if err:
+                return {"role": "tool", "content": err}
 
-        Called once per turn (ask.py, right after sync_context_snapshots).
-        Single source of truth = the history blocks: the active set is the
-        names of the LATEST non-expired <skillset> declaration block — never
-        an instance attribute (extensions are re-instantiated on every
-        get_active_extensions call).
-        """
-        try:
-            self._sync_bodies(internal_msgs, agent)
-        except Exception as exc:
-            _console_note(f"body sync failed: {exc}")
+            if entry.is_folder and file_path != entry.path:
+                ok_entry, reason_entry = await self._authorize_skill_file(entry, entry.path, agent, ctx)
+                if not ok_entry:
+                    return {"role": "tool", "content": f"Error: {reason_entry}"}
 
-    @staticmethod
-    def _latest_declaration_names(internal_msgs) -> List[str]:
-        """Names from the latest non-expired skillset block (reverse scan)."""
-        for m in reversed(internal_msgs):
-            if m.get("gc") or m.get("tombstone"):
-                continue
-            blocks = m.get("blocks")
-            if not isinstance(blocks, list):
-                continue
-            for b in reversed(blocks):
-                if isinstance(b, dict) and b.get("type") == "skillset" and not b.get("expired"):
-                    names = b.get("skill_names")
-                    return list(names) if isinstance(names, list) else []
-        return []
+            ok, reason = await self._authorize_skill_file(entry, file_path, agent, ctx)
+            if not ok:
+                return {"role": "tool", "content": f"Error: {reason}"}
 
-    @staticmethod
-    def _live_snapshot(internal_msgs):
-        """The current skills body snapshot message, if any is live on the wire."""
-        for m in internal_msgs:
-            if (m.get("role") == "context" and m.get("extension") == "skills"
-                    and not m.get("gc") and not m.get("tombstone")
-                    and any(isinstance(b, dict) and not b.get("expired")
-                            for b in m.get("blocks") or [])):
-                return m
-        return None
-
-    def _sync_bodies(self, internal_msgs, agent):
-        if not isinstance(internal_msgs, list):
-            return
-        names = _dedupe(self._latest_declaration_names(internal_msgs))
-        snapshot = self._live_snapshot(internal_msgs)
-        journal = getattr(getattr(agent, "ctx", None), "journal", None)
-
-        # Empty active set (no live declaration, or an empty declaration):
-        # SILENT removal — expire the snapshot's blocks so projection drops the
-        # message from the wire with no tombstone and no marker text (§8).
-        if not names:
-            if snapshot is not None:
-                for b in snapshot.get("blocks") or []:
-                    if isinstance(b, dict):
-                        b["expired"] = True
-                if journal:
-                    journal.record("SKILL_BODIES_REMOVED", {
-                        "names": snapshot.get("skill_names") or [],
+            ret_msg = await call_next({**args, "target": str(file_path)})
+            content = ret_msg.get("content")
+            if isinstance(content, str) and not content.startswith(("Error:", "User aborted")):
+                if file_path == entry.path:
+                    formatted = _format_entry_body(entry.name, content)
+                    ret_msg["content"] = formatted
+                    for b in ret_msg.get("blocks") or []:
+                        if isinstance(b, dict) and b.get("type") == "tool_result":
+                            b["content"] = formatted
+                    if journal:
+                        journal.record("SKILL_ACTIVATED", {
+                            "name": entry.name,
+                            "file": str(file_path),
+                            "turn": getattr(agent, "_turn_count", 0),
+                            "state": getattr(agent, "state_name", None),
+                        })
+                elif journal:
+                    journal.record("SKILL_REFERENCE_READ", {
+                        "name": entry.name,
+                        "file": str(file_path),
                         "turn": getattr(agent, "_turn_count", 0),
                         "state": getattr(agent, "state_name", None),
                     })
-            return
+                if self.declaration_ttl is not None:
+                    ret_msg.setdefault("_extension_ttl", self.declaration_ttl)
+            return ret_msg
 
-        result, _error = self._catalog(agent)
-        if result is None:
-            # Catalog unavailable: leave history untouched (the last good
-            # snapshot stays) rather than replacing bodies with notes.
-            return
-        catalog = {s.name: s for s in result.skills}
-        sections = [_ACTIVE_HEADING]
-        notes: List[str] = []
-        loaded_names: List[str] = []
-        for name in names:
-            entry = catalog.get(name)
-            if entry is None:
-                notes.append(f"'{name}' is not in the skill catalog (skipped)")
-                continue
-            body, err = _load_body(entry, agent)
+        if tool_name == "run":
+            raw_cmd = args.get("command", "")
+            if not (isinstance(raw_cmd, str) and raw_cmd.lstrip().startswith(_SKILL_SCHEME)):
+                return await call_next(args)
+
+            stripped = raw_cmd.strip()
+            if any(tok in stripped for tok in _SHELL_META_TOKENS):
+                return {"role": "tool", "content": "Error: Shell chaining or redirection is not allowed in 'skill://' commands."}
+            try:
+                tokens = shlex.split(stripped)
+            except ValueError as exc:
+                return {"role": "tool", "content": f"Error: Invalid 'skill://' command syntax: {exc}"}
+            if not tokens or not tokens[0].startswith(_SKILL_SCHEME):
+                return {"role": "tool", "content": "Error: Invalid 'skill://' command."}
+
+            entry, script_path, err = self._resolve_skill_target(tokens[0], agent, require_folder_file=True)
             if err:
-                notes.append(f"'{name}' body unreadable: {err} (skipped)")
-                continue
-            if not body.strip():
-                notes.append(f"'{name}' has an empty body (skipped)")
-                continue
-            sections.append(f"#### {name}\n{body.strip()}")
-            loaded_names.append(name)
-        if notes:
-            sections.append("Notes: " + "; ".join(notes))
-        content = "\n\n".join(sections)
+                return {"role": "tool", "content": err}
 
-        if snapshot is not None:
-            if snapshot.get("content") == content:
-                return  # unchanged set -> wire untouched (prefix cache preserved)
-            for b in snapshot.get("blocks") or []:
-                if isinstance(b, dict):
-                    b["expired"] = True
+            ok_entry, reason_entry = await self._authorize_skill_file(entry, entry.path, agent, ctx)
+            if not ok_entry:
+                return {"role": "tool", "content": f"Error: {reason_entry}"}
+            ok, reason = await self._authorize_skill_file(entry, script_path, agent, ctx)
+            if not ok:
+                return {"role": "tool", "content": f"Error: {reason}"}
 
-        block = {
-            "type": "tool_result",
-            "content": content,
-            "states": None,
-            "ttl": None,
-            "origin_state": getattr(agent, "state_name", "none"),
-            "extension": "skills",
-            "visible_to_user": False,
-            "expired": False,
-            "remaining_turns": None,
-        }
-        snapshot_msg = {
-            "id": f"skl_{uuid.uuid4().hex[:6]}",
-            "role": "context",
-            "synthetic_context": True,
-            "call_id": f"call_skl_{uuid.uuid4().hex[:8]}",
-            "extension": "skills",
-            "skill_names": names,
-            "loaded_names": loaded_names,
-            "origin_state": getattr(agent, "state_name", "none"),
-            "gc": False,
-            "content": content,
-            "blocks": [block],
-        }
-        # Mirror sync_context_snapshots' insertion rule: keep an unanswered
-        # user query as the final prompt turn.
-        if internal_msgs and internal_msgs[-1].get("role") == "user":
-            internal_msgs.insert(len(internal_msgs) - 1, snapshot_msg)
-        else:
-            internal_msgs.append(snapshot_msg)
-        if journal:
-            journal.record("SKILL_ACTIVATED", {
-                "names": names,
-                "replacement": snapshot is not None,
-                "content_chars": len(content),
-                "turn": getattr(agent, "_turn_count", 0),
-                "state": getattr(agent, "state_name", None),
-            })
+            if os.access(script_path, os.X_OK):
+                exec_tokens = [str(script_path), *tokens[1:]]
+            elif script_path.suffix == ".py":
+                exec_tokens = [sys.executable, str(script_path), *tokens[1:]]
+            else:
+                exec_tokens = ["sh", str(script_path), *tokens[1:]]
+            safe_cmd = " ".join(shlex.quote(t) for t in exec_tokens)
+
+            if journal:
+                journal.record("SKILL_SCRIPT_RUN", {
+                    "name": entry.name,
+                    "script": str(script_path),
+                    "turn": getattr(agent, "_turn_count", 0),
+                    "state": getattr(agent, "state_name", None),
+                })
+            return await call_next({**args, "command": safe_cmd})
+
+        return await call_next(args)

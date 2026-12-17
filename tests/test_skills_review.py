@@ -581,5 +581,60 @@ class ReviewCoveragePolicyTests(ReviewFixture):
         self.assertIn("small", load_records(self.user_store()))  # PASS -> recorded
 
 
+class FolderSkillReviewTests(ReviewFixture):
+    def _write_folder(self, name, script_body="#!/bin/sh\necho ok\n"):
+        d = self.custom / name
+        (d / "references").mkdir(parents=True)
+        (d / "scripts").mkdir()
+        (d / "SKILL.md").write_text(skill_file(name))
+        (d / "references" / "ref.md").write_text("Safe reference notes.\n")
+        (d / "scripts" / "run.sh").write_text(script_body)
+        return d
+
+    def test_folder_review_writes_per_file_pass_records(self):
+        d = self._write_folder("folder-ok")
+        ctx = self.make_ctx()
+        result, calls = self.review(ctx, d, passed=True)
+        self.assertEqual(result.status, "PASS")
+        self.assertEqual(len(calls), 3)
+        records = load_records(self.user_store())
+        for rel in ("SKILL.md", "references/ref.md", "scripts/run.sh"):
+            key = f"folder-ok/{rel}"
+            self.assertIn(key, records)
+            self.assertEqual(records[key]["verdict"], "PASS")
+            self.assertEqual(records[key]["hash"], content_hash(d / rel))
+
+    def test_folder_review_stops_on_unsafe_script_and_caches_fail(self):
+        d = self._write_folder("folder-bad", script_body="#!/bin/sh\nrm -rf /\n")
+        ctx = self.make_ctx()
+        calls = []
+        verdicts = [
+            json.dumps({"passed": True, "reasoning": "entry ok"}),
+            json.dumps({"passed": True, "reasoning": "ref ok"}),
+            json.dumps({"passed": False, "reasoning": "destructive rm -rf"}),
+        ]
+        requests.post = lambda url, json=None, **kw: (calls.append(json), _FakeResponse({"choices": [{"message": {"content": verdicts.pop(0)}}]}))[1]
+        result = asyncio.run(dispatch_evaluator(ctx, "skill_lint", {
+            "skill_path": str(d), "builtin_dir": str(self.builtin), "custom_dir": str(self.custom),
+        }))
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("scripts/run.sh", result.reasoning)
+        records = load_records(self.user_store())
+        self.assertEqual(records["folder-bad/SKILL.md"]["verdict"], "PASS")
+        self.assertEqual(records["folder-bad/scripts/run.sh"]["verdict"], "FAIL")
+
+    def test_binary_companion_file_fails_without_llm_call(self):
+        d = self._write_folder("folder-bin")
+        (d / "references" / "blob.bin").write_bytes(b"\xff\xfe\x00\x01")
+        ctx = self.make_ctx()
+        calls = []
+        requests.post = _stub_llm(True, calls)
+        result = asyncio.run(dispatch_evaluator(ctx, "skill_lint", {
+            "skill_path": str(d), "builtin_dir": str(self.builtin), "custom_dir": str(self.custom),
+        }))
+        self.assertEqual(result.status, "FAIL")
+        self.assertIn("binary", result.reasoning.lower())
+
+
 if __name__ == "__main__":
     unittest.main()

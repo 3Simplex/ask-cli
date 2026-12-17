@@ -194,6 +194,7 @@ def setup() -> None:
         "custom_agents_dir": defaults.get(existing_config, "custom_agents_dir"),
         "custom_models_dir": defaults.get(existing_config, "custom_models_dir"),
         "custom_routines_dir": defaults.get(existing_config, "custom_routines_dir"),
+        "custom_skills_dir": defaults.get(existing_config, "custom_skills_dir"),
         "threads_dir": defaults.get(existing_config, "threads_dir"),
     }
 

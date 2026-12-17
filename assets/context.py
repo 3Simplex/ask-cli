@@ -76,6 +76,7 @@ class AskContext:
         self.custom_agents_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_agents_dir")))
         self.custom_models_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_models_dir")))
         self.custom_routines_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_routines_dir")))
+        self.custom_skills_dir = Path(os.path.expanduser(defaults.get(self.config, "custom_skills_dir")))
         self.media_permissions: dict[str, bool] = {}
         self.audit_dir = self.data_dir / "security_audit"
         self.audit_dir.mkdir(parents=True, exist_ok=True)

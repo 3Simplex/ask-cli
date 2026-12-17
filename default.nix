@@ -20,6 +20,7 @@ pkgs.stdenv.mkDerivation {
     unset ASK_ASSETS_DIR
     PYTHONPATH="$PWD" ${pythonEnv}/bin/python3 -m unittest discover -s tests -p 'test_*.py'
     ${pythonEnv}/bin/python3 generate_docs.py --check
+    PYTHONPATH="$PWD" ${pythonEnv}/bin/python3 check_skills.py --check
     runHook postCheck
   '';
 

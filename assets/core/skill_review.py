@@ -17,6 +17,7 @@ inherits the developer's approval (different content → different hash →
 different domain).
 """
 
+import os
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,49 +43,78 @@ TRUST_MODES = ("enforce", "warn", "lint", "off")
 DEFAULT_TRUST_MODE = "enforce"
 
 
-def _content_target(path):
-    """The content unit to hash for a skill path.
-
-    Folder skills (…/<name>/SKILL.md) hash the whole FOLDER so tampering with
-    references/ or scripts/ is detected; single-file skills hash the file.
-    make_record and the runtime trust gate both use this so the recorded hash
-    and the checked hash always agree.
-    """
+def entry_file(path) -> Path:
+    """Resolve a skill path (file or directory) to its readable file."""
     p = Path(path)
-    if p.name == "SKILL.md":
-        return p.parent
+    if p.is_dir():
+        return p / "SKILL.md"
     return p
 
 
-def _symlink_escapes(root, target_path) -> bool:
+def find_skill_root(path) -> Optional[Path]:
+    """Return the enclosing folder-skill root (directory with SKILL.md), or None."""
+    p = Path(path)
+    if p.is_dir():
+        return p if (p / "SKILL.md").is_file() else None
+    if p.name == "SKILL.md":
+        return p.parent
+    for parent in p.parents:
+        if (parent / "SKILL.md").is_file():
+            return parent
+    return None
+
+
+def record_key(skill_path, skill_root=None) -> Tuple[str, Optional[Path]]:
+    """Canonical store key for a skill file: '<name>' or '<folder>/<relpath>'."""
+    p = Path(skill_path)
+    root = Path(skill_root) if skill_root else find_skill_root(p)
+    if root is not None:
+        if p == root:
+            return f"{root.name}/SKILL.md", root
+        try:
+            rel = p.relative_to(root).as_posix()
+        except ValueError:
+            rel = p.resolve().relative_to(root.resolve()).as_posix()
+        return f"{root.name}/{rel}", root
+    return p.stem, None
+
+
+def _content_target(path):
+    """The content unit to hash for a skill file or folder."""
+    return Path(path)
+
+
+def _symlink_escapes(root, target_path, domain_root=None) -> bool:
     """True if a symlink under the skill's content unit resolves OUTSIDE it.
 
     Developer-shipped skills must be self-contained (design §11): a symlink
     pointing outside the skill folder binds the approval to content that lives
     outside the approved unit — that is rejected by the trust gate. For folder
     skills, every entry under the root is checked (references/, scripts/, and
-    nested paths included — the same enumeration content_hash uses). A symlink
-    resolving to another file WITHIN the folder is fine: content_hash follows
-    it and hashes the target's bytes, so the approval still covers the real
-    content. A broken symlink resolves outside the root and is rejected.
-
-    Custom/user-domain skills are not checked here — they keep full symlink
-    flexibility (a user may legitimately point references at their own files).
+    nested paths included). Top-level symlinks are checked against domain_root
+    when provided, and broken symlinks are always rejected.
     """
-    root = Path(root).resolve()
+    resolved_root = Path(root).resolve()
+    resolved_domain = Path(domain_root).resolve() if domain_root is not None else None
+    tp = Path(target_path)
+    if tp.is_symlink() and not tp.exists():
+        return True
 
-    def _escapes(p: Path) -> bool:
+    def _escapes(p: Path, boundary: Path) -> bool:
         try:
-            return not p.resolve().is_relative_to(root)
+            return not p.resolve().is_relative_to(boundary)
         except OSError:
             return True  # unresolvable link: cannot stay contained
 
-    if target_path.is_file() and not target_path.is_dir():
-        if target_path.is_symlink():
-            return _escapes(target_path)
+    if tp.is_symlink() and resolved_domain is not None and _escapes(tp, resolved_domain):
+        return True
+    if tp.is_file() and not tp.is_dir():
+        if tp.is_symlink():
+            boundary = resolved_domain if resolved_domain is not None else resolved_root
+            return _escapes(tp, boundary)
         return False
-    for child in target_path.rglob("*"):
-        if child.is_symlink() and _escapes(child):
+    for child in tp.rglob("*"):
+        if child.is_symlink() and _escapes(child, resolved_root):
             return True
     return False
 
@@ -116,23 +146,31 @@ def _resolve_developer_base(skill_path, builtin_dir=None) -> Optional[Path]:
          _structural_developer_base), then by the legacy candidate dirs as a
          fallback for non-`assets/skills` layouts.
     """
-    path = Path(skill_path).resolve()
+    raw_abs = Path(os.path.abspath(str(skill_path)))
+    resolved = Path(skill_path).resolve()
     if builtin_dir is not None:
-        base = Path(builtin_dir).resolve()
-        try:
-            path.relative_to(base)
-            return base
-        except ValueError:
-            return None
-    structural = _structural_developer_base(path)
-    if structural is not None:
-        return structural
-    for base in _builtin_dir_candidates():
-        try:
-            path.relative_to(base)
-            return base
-        except ValueError:
-            continue
+        for candidate, base in (
+            (raw_abs, Path(os.path.abspath(str(builtin_dir)))),
+            (resolved, Path(builtin_dir).resolve()),
+        ):
+            try:
+                candidate.relative_to(base)
+                return Path(builtin_dir).resolve()
+            except ValueError:
+                continue
+        return None
+    for candidate in (raw_abs, resolved):
+        structural = _structural_developer_base(candidate)
+        if structural is not None:
+            return structural
+    for candidate in (raw_abs, resolved):
+        for base in _builtin_dir_candidates():
+            for b in (Path(os.path.abspath(str(base))), base):
+                try:
+                    candidate.relative_to(b)
+                    return base
+                except ValueError:
+                    continue
     return None
 
 
@@ -208,8 +246,8 @@ def write_record(store_path, skill_name: str, record: dict) -> None:
     p.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
-def make_record(skill_path, verdict: str = "PASS", reasoning: str = "") -> Tuple[str, dict]:
-    """Build the review record for a skill file. Returns (skill_name, record).
+def make_record(skill_path, verdict: str = "PASS", reasoning: str = "", skill_root=None) -> Tuple[str, dict]:
+    """Build the review record for a skill file. Returns (record_key, record).
 
     Record shape is design §4.1: hash, verdict, evaluator_version,
     reviewed_at, author, version (+ reasoning on a FAIL verdict). The skill
@@ -219,13 +257,14 @@ def make_record(skill_path, verdict: str = "PASS", reasoning: str = "") -> Tuple
     stored reason) instead of re-running the review; editing the content
     changes the hash and re-opens review.
     """
-    p = Path(skill_path)
-    digest = content_hash(_content_target(p))
-    name = p.parent.name if p.name == "SKILL.md" else p.stem
+    p = entry_file(skill_path)
+    name, detected_root = record_key(p, skill_root=skill_root)
+    digest = content_hash(p)
+    meta_path = (detected_root / "SKILL.md") if detected_root is not None else p
     author = ""
     version = ""
     try:
-        text = p.read_text(encoding="utf-8", errors="replace")
+        text = meta_path.read_text(encoding="utf-8", errors="replace")
         fields, _ = parse_frontmatter(text)
         author = fields.get("author", "").strip()
         version = fields.get("version", "").strip()
@@ -244,7 +283,7 @@ def make_record(skill_path, verdict: str = "PASS", reasoning: str = "") -> Tuple
     return name, record
 
 
-def trust_record(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> Tuple[str, Optional[dict]]:
+def trust_record(skill_path, skill_name=None, builtin_dir=None, custom_dir=None, skill_root=None) -> Tuple[str, Optional[dict]]:
     """Classify one skill AND return its store record. Returns (verdict, record|None).
 
     Verdicts:
@@ -257,11 +296,14 @@ def trust_record(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> T
       "unapproved" — no record for this skill in its store.
       "unreadable" — the content cannot be hashed (missing/unreadable file).
     """
+    p = entry_file(skill_path)
+    if skill_name is None:
+        skill_name, _ = record_key(p, skill_root=skill_root)
     try:
-        digest = content_hash(_content_target(skill_path))
+        digest = content_hash(p)
     except Exception:
         return "unreadable", None
-    store = resolve_store(skill_path, builtin_dir=builtin_dir, custom_dir=custom_dir)
+    store = resolve_store(p, builtin_dir=builtin_dir, custom_dir=custom_dir)
     record = load_records(store).get(skill_name)
     if not isinstance(record, dict):
         return "unapproved", None
@@ -271,9 +313,9 @@ def trust_record(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> T
     return "tampered", record
 
 
-def trust_verdict(skill_path, skill_name, builtin_dir=None, custom_dir=None) -> str:
+def trust_verdict(skill_path, skill_name=None, builtin_dir=None, custom_dir=None, skill_root=None) -> str:
     """Classify one skill against its trust-domain store (see trust_record)."""
-    verdict, _record = trust_record(skill_path, skill_name, builtin_dir=builtin_dir, custom_dir=custom_dir)
+    verdict, _record = trust_record(skill_path, skill_name, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=skill_root)
     return verdict
 
 
@@ -323,19 +365,22 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
     kept = []
     for skill in entries:
         target = skill.root if getattr(skill, "is_folder", False) else skill.path
+        entry = skill.path
+        key = f"{skill.name}/SKILL.md" if getattr(skill, "is_folder", False) else skill.name
         # Developer-domain hardening (checked BEFORE the hash verdict so an
         # otherwise-matching record cannot smuggle an escaping symlink past):
         # shipped skills must be self-contained. Custom/user skills keep full
         # symlink flexibility and are never hard-rejected here. Domain
         # resolution matches resolve_store, so a structural (checkout)
         # developer store is recognized regardless of the runtime env.
-        if _resolve_developer_base(target, builtin_dir) is not None and _symlink_escapes(target, target):
+        dev_base = _resolve_developer_base(target, builtin_dir)
+        if dev_base is not None and _symlink_escapes(target, target, domain_root=dev_base):
             notes.append(
                 f"[trust] '{skill.name}' contains a symlink escaping its folder; "
                 "blocked (shipped skills must be self-contained)"
             )
             continue
-        verdict, record = trust_record(target, skill.name, builtin_dir=builtin_dir, custom_dir=custom_dir)
+        verdict, record = trust_record(entry, key, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=skill.root)
         if verdict == "trusted":
             kept.append(skill)
         elif verdict == "failed":
@@ -351,7 +396,7 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
             notes.append(f"[trust] '{skill.name}' content is unreadable; blocked")
         else:  # unapproved
             if mode == "enforce":
-                notes.append(f"[trust] '{skill.name}' has no approved review record; blocked — run `ask -e skill_lint {target}` to approve")
+                notes.append(f"[trust] '{skill.name}' has no approved review record; blocked — run `ask -e skill_lint {entry}` to approve")
             elif mode == "lint":
                 notes.append(f"[trust] '{skill.name}' not yet reviewed; allowed pending triggered `skill_lint` (a FAIL verdict drops it on declare)")
                 kept.append(skill)

@@ -22,18 +22,6 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent
 
 
-def _scan_shipped(builtin_dir):
-    """Yield (skill_name, content_target, path) for each shipped skill."""
-    from assets.core.skills import scan_skills
-    from assets.core.skill_review import _content_target
-    result = scan_skills(builtin_dir=builtin_dir, custom_dir=Path(builtin_dir) / "__no_custom__")
-    for skill in result.skills:
-        if not skill.valid:
-            continue
-        target = skill.root if getattr(skill, "is_folder", False) else skill.path
-        yield skill.name, target, skill.path
-
-
 def main(argv=None):
     parser = argparse.ArgumentParser(description="Verify shipped skills match their review records.")
     parser.add_argument("--check", action="store_true",
@@ -47,8 +35,8 @@ def main(argv=None):
     builtin_dir = Path(args.skills_dir) if args.skills_dir else ROOT / "assets" / "skills"
     store_path = Path(args.store) if args.store else builtin_dir / "reviews.json"
 
-    from assets.core.skill_review import load_records, _content_target
-    from assets.core.skills import content_hash
+    from assets.core.skill_review import load_records, _symlink_escapes
+    from assets.core.skills import content_hash, scan_skills
 
     records = load_records(store_path)
     if not builtin_dir.is_dir():
@@ -59,21 +47,42 @@ def main(argv=None):
         print(f"no built-in skills dir at {builtin_dir}; nothing to do")
         return 0
 
+    result = scan_skills(builtin_dir=builtin_dir, custom_dir=Path(builtin_dir) / "__no_custom__")
     problems = []
+    for note in result.notes:
+        problems.append(f"invalid shipped skill: {note}")
+
     checked = 0
-    for name, target, _path in _scan_shipped(builtin_dir):
-        checked += 1
-        record = records.get(name)
-        if not isinstance(record, dict):
-            problems.append(f"{name}: no review record (unreviewed) — run `ask -e skill_lint {target}`")
+    for skill in result.skills:
+        target = skill.root if getattr(skill, "is_folder", False) else skill.path
+        if _symlink_escapes(target, target, domain_root=builtin_dir):
+            problems.append(f"{skill.name}: contains a symlink escaping its directory")
             continue
-        try:
-            digest = content_hash(_content_target(target))
-        except Exception as exc:
-            problems.append(f"{name}: content unreadable ({exc})")
-            continue
-        if record.get("hash") != digest:
-            problems.append(f"{name}: content hash changed since review — modified/unreviewed; re-run `ask -e skill_lint {target}`")
+        if getattr(skill, "is_folder", False):
+            files = [
+                (f"{skill.name}/{c.relative_to(skill.root).as_posix()}", c)
+                for c in sorted(skill.root.rglob("*"), key=lambda p: p.relative_to(skill.root).as_posix())
+                if c.is_file()
+            ]
+        else:
+            files = [(skill.name, skill.path)]
+
+        for key, fpath in files:
+            checked += 1
+            record = records.get(key)
+            if not isinstance(record, dict):
+                problems.append(f"{key}: no review record (unreviewed) — run `ask -e skill_lint {fpath}`")
+                continue
+            if str(record.get("verdict", "")).strip().upper() != "PASS":
+                problems.append(f"{key}: review verdict is '{record.get('verdict')}' (must be PASS) — fix and re-run `ask -e skill_lint {fpath}`")
+                continue
+            try:
+                digest = content_hash(fpath)
+            except Exception as exc:
+                problems.append(f"{key}: content unreadable ({exc})")
+                continue
+            if record.get("hash") != digest:
+                problems.append(f"{key}: content hash changed since review — re-run `ask -e skill_lint {fpath}`")
 
     if problems:
         print(f"skill review records are stale ({len(problems)} problem(s)):")

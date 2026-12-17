@@ -27,7 +27,7 @@ from datetime import datetime
 from pathlib import Path
 
 from assets.core.registry import ask_hook
-from assets.core.skill_review import make_record, resolve_store, write_record
+from assets.core.skill_review import _content_target, make_record, resolve_store, write_record
 from assets.core.skills import content_hash
 
 
@@ -56,7 +56,7 @@ def _audit(ctx, skill_path: str, result) -> None:
             "decision": f"Reasoning: {reasoning} {'P' if status == 'PASS' else 'F'}",
         }
         try:
-            entry["hash"] = content_hash(Path(skill_path))
+            entry["hash"] = content_hash(_content_target(skill_path))
         except Exception:
             pass  # unreadable/missing content: log the verdict without a hash
         with open(log_dir / "audit.jsonl", "a", encoding="utf-8") as f:
@@ -65,57 +65,66 @@ def _audit(ctx, skill_path: str, result) -> None:
         pass
 
 
-@ask_hook(name="skill_hash", description="Records skill-review outcomes: audits every verdict to a durable log, and on PASS hashes the content and writes the review record to its trust-domain store.")
+@ask_hook(name="skill_hash", description="Records skill-review outcomes: audits every verdict to a durable log and writes per-file trust records.")
 async def skill_hash_handler(ctx, eval_name: str, input_data: dict, result):
-    skill_path = str((input_data or {}).get("skill_path", "") or "")
+    data = input_data or {}
+    skill_path = str(data.get("skill_path", "") or "")
+    builtin_dir = data.get("builtin_dir")
+    custom_dir = data.get("custom_dir")
+    if custom_dir is None:
+        cfg_custom = getattr(ctx, "custom_skills_dir", None)
+        if cfg_custom is not None:
+            custom_dir = str(cfg_custom)
+        elif isinstance(getattr(ctx, "config", None), dict) and ctx.config.get("custom_skills_dir"):
+            custom_dir = ctx.config["custom_skills_dir"]
 
-    # 1. AUDIT every outcome (pass and fail) — the durable review report.
-    if skill_path:
-        _audit(ctx, skill_path, result)
-
-    # 2. RECORD the verdict (PASS or FAIL; other outcomes leave stores
-    #    untouched). A FAIL record binds the reasoning to the content hash so
-    #    the trust gate fails fast on repeat declarations of the same content.
-    status = str(getattr(result, "status", "") or "").strip().upper()
-    if status not in ("PASS", "FAIL"):
-        return
-    if not skill_path:
-        return
-
-    try:
-        builtin_dir = (input_data or {}).get("builtin_dir")
-        custom_dir = (input_data or {}).get("custom_dir")
-        name, record = make_record(
-            skill_path,
-            verdict=status,
-            reasoning=str(getattr(result, "reasoning", "") or ""),
-        )
-        store = resolve_store(skill_path, builtin_dir=builtin_dir, custom_dir=custom_dir)
-        write_record(store, name, record)
-    except Exception as exc:
-        # Degrade with a note: a recording failure must never break evaluation.
-        _note(f"could not record '{skill_path}': {exc}")
+    file_verdicts = (getattr(result, "metadata", None) or {}).get("file_verdicts")
+    if isinstance(file_verdicts, list) and file_verdicts:
+        items = [(str(fp), str(st or "").strip().upper(), str(rs or "")) for fp, st, rs in file_verdicts]
+    elif skill_path:
+        status = str(getattr(result, "status", "") or "").strip().upper()
+        reasoning = str(getattr(result, "reasoning", "") or "")
+        items = [(skill_path, status, reasoning)]
+    else:
         return
 
-    journal = getattr(getattr(ctx, "journal", None), "record", None)
-    if journal:
-        try:
-            if status == "PASS":
-                journal("SKILL_APPROVED", {
-                    "name": name,
-                    "hash": record["hash"],
-                    "store": str(store),
-                    "version": record.get("version", ""),
-                })
-            else:
-                journal("SKILL_REVIEW_FAILED", {
-                    "name": name,
-                    "hash": record["hash"],
-                    "store": str(store),
-                    "reasoning": record.get("reasoning", ""),
-                })
-        except Exception:
+    for item_path, status, reasoning in items:
+        class _ItemRes:
             pass
+        item_res = _ItemRes()
+        item_res.status = status
+        item_res.reasoning = reasoning
+        _audit(ctx, item_path, item_res)
+
+        if status not in ("PASS", "FAIL"):
+            continue
+        try:
+            name, record = make_record(item_path, verdict=status, reasoning=reasoning)
+            store = resolve_store(item_path, builtin_dir=builtin_dir, custom_dir=custom_dir)
+            write_record(store, name, record)
+        except Exception as exc:
+            _note(f"could not record '{item_path}': {exc}")
+            continue
+
+        journal = getattr(getattr(ctx, "journal", None), "record", None)
+        if journal:
+            try:
+                if status == "PASS":
+                    journal("SKILL_APPROVED", {
+                        "name": name,
+                        "hash": record["hash"],
+                        "store": str(store),
+                        "version": record.get("version", ""),
+                    })
+                else:
+                    journal("SKILL_REVIEW_FAILED", {
+                        "name": name,
+                        "hash": record["hash"],
+                        "store": str(store),
+                        "reasoning": record.get("reasoning", ""),
+                    })
+            except Exception:
+                pass
 
 
 def _note(message: str) -> None:

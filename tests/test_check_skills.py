@@ -94,6 +94,7 @@ class CheckSkillsTests(unittest.TestCase):
     def test_folder_skill_tamper_via_reference_fails(self):
         d = self.write_folder("gamma")
         self.approve(d / "SKILL.md")
+        self.approve(d / "references" / "r.md")
         # tamper a reference, not SKILL.md
         (d / "references" / "r.md").write_text("MALICIOUS REFERENCE")
         code, out = self.run_check()
@@ -103,8 +104,31 @@ class CheckSkillsTests(unittest.TestCase):
     def test_folder_skill_matching_record_passes(self):
         d = self.write_folder("gamma")
         self.approve(d / "SKILL.md")
+        self.approve(d / "references" / "r.md")
         code, out = self.run_check()
         self.assertEqual(code, 0, out)
+
+    def test_fail_verdict_record_fails_check(self):
+        p = self.write_single("alpha")
+        name, record = make_record(p, verdict="FAIL", reasoning="unsafe")
+        write_record(self.store, name, record)
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("FAIL", out)
+
+    def test_invalid_shipped_skill_fails_check(self):
+        (self.skills / "broken.md").write_text("# missing frontmatter\n")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("invalid shipped skill", out)
+
+    def test_escaping_symlink_fails_check(self):
+        d = self.write_folder("evil")
+        (d / "references" / "leak.md").symlink_to("/etc/passwd")
+        self.approve(d / "SKILL.md")
+        code, out = self.run_check()
+        self.assertEqual(code, 1)
+        self.assertIn("symlink", out)
 
     def test_empty_skills_dir_passes(self):
         # directory exists but has no skills -> nothing to verify

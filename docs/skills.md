@@ -1,5 +1,5 @@
 ---
-when_to_read: "Authoring, shipping, or debugging skills, the <skillset> activation loop, or the skill trust/review pipeline."
+when_to_read: "Authoring, shipping, or debugging skills, skill:// tool access, or the skill trust/review pipeline."
 related: ["extensions.md", "evaluators.md", "agents.md", "config.md"]
 ---
 # Skills
@@ -32,7 +32,7 @@ Frontmatter (YAML, six fields):
 
 | Field | Required | Meaning |
 | --- | --- | --- |
-| `name` | yes | Machine id; matches the file/dir name; the token you type in `<skillset>` |
+| `name` | yes | Machine id; matches the file/dir name; the name used in `skill://<name>` |
 | `description` | yes | The routing signal — phrase it **"Use when… / Not for…"** |
 | `version` | yes | Semver `MAJOR.MINOR.PATCH`; used for staleness comparison |
 | `author` | no | Attribution name (the "sign"); not a trust control |
@@ -63,50 +63,34 @@ bundled skill and the built-in `version` is newer, a staleness note is emitted.
 
 ## Discovery & activation
 
-The **skills extension** (`@ask_extension(name="skills")`) scans both directories,
-validates structure, and injects a **catalog** (name + description per skill)
-into the system prompt. The catalog is re-scanned every turn, so mid-session
-installs, approvals, and removals surface on the next turn; the cache only keeps
-the rendered output byte-stable when content is unchanged (prompt-prefix caching).
+The **skills extension** (`@ask_extension(name="skills")`, subclassing
+`BaseToolExtension`) scans both directories, validates structure, and injects a
+**catalog** (name + description per skill) into the system prompt while augmenting
+`read` and `run`:
 
-Two paths an agent may take toward a skill — only one of them activates:
-
-1. **`<skillset>` declaration** — END a reply with `<skillset>name, name</skillset>` to
-   declare the skills needed for the *next* turn. Only a trailing span counts: a span
-   whose closing tag is followed by nothing but whitespace. Spans mid-prose (an agent
-   explaining the syntax), in quotes, or in code fences are inert — not parsed, not
-   journaled, left intact. The declaration is parsed, validated against the catalog,
-   and journaled (`SKILL_DECLARED`). It prepares the named skills for the next turn and
-   grants them only for that turn: the declaration tag itself stays visible for a
-   turn-based TTL (default 3, configurable) so a stale tag cannot pattern-lock the
-   agent, but nothing carries a skill forward — if a skill is needed on a later turn,
-   declare it again on each turn.
-2. **Direct `read` is NOT activation** — reading any file, skill or not, is data
-   ingestion and is always allowed (authoring, reviewing, debugging untrusted skills
-   included). It confers no trust status and never activates a skill. Only a
-   `<skillset>` declaration carries a trust verdict and loads instructions; do not
-   treat a read SKILL.md as vetted or active content.
+1. **`skill://` access via `read` and `run`** —
+   - `read(target="skill://<name>")` loads the skill's entry file (`SKILL.md` or `<name>.md`) and journals `SKILL_ACTIVATED`.
+   - `read(target="skill://<name>/references/<file>")` reads a companion reference file inside a folder skill (`SKILL_REFERENCE_READ`).
+   - `run(command="skill://<name>/scripts/<script> [args...]")` executes a bundled script (`SKILL_SCRIPT_RUN`, still subject to `security_watcher` / confirmation / `bwrap`, with shell chaining disabled).
+   - Loaded skill reads default to `declaration_ttl` turns (default `3`, configurable) before expiring to `[Output expired]`.
+2. **Plain `read(<path>)` / `run(<cmd>)` stay data/command operations** — reading a file
+   on disk with a filesystem path is always allowed for authoring or debugging and never
+   confers skill trust or activation.
 
 A **whitelist** (`"whitelist": ["name", "path/to/dir", …]` in the extension config, on the
 agent or a state) is an allow-list filter: only the named skills (and every catalog
 skill under any listed directory, at any depth) appear in the catalog and are
-declarable via `<skillset>`. A state-level whitelist replaces the agent-level list
+accessible via `skill://`. A state-level whitelist replaces the agent-level list
 (same replacement semantics as `allowed_tools`). `"whitelist_mode": "hide"` (default)
 drops non-whitelisted skills entirely; `"visible"` shows them in the catalog but
-rejects `<skillset>` declarations for them. Absent or empty whitelist → no filtering.
-
-## Body lifecycle
-
-A skill body is present in context **only while the skill is in the active skillset**.
-When the latest declaration is superseded, expires, or empties, the body is removed
-**silently** — no tombstone, no `[Output expired]` marker. This is safe here (unlike
-the `ttl` extension) because skill bodies are *re-loadable*: the catalog stays visible
-and re-declaration is a cheap append, so nothing vanishes without recourse.
+rejects `skill://` calls for them. An absent or empty whitelist (`[]`) means no filtering;
+a non-empty whitelist that matches nothing exposes zero skills.
 
 ## Trust & review
 
-Skills are gated by content hash. Two review stores, one per trust domain, **never
-mixed**:
+Skills are gated **per file** by content hash (`<name>` for single-file skills;
+`<name>/<relpath>` for files inside folder skills). Two review stores, one per trust
+domain, **never mixed**:
 
 | Store | Path | Validates |
 | --- | --- | --- |
@@ -116,43 +100,36 @@ mixed**:
 The pipeline rides existing evaluator/hook machinery:
 
 - **`skill_lint`** (`@ask_evaluator`) reviews a skill's *substance* — description
-  clarity and safety — treating the content as untrusted data.
+  clarity and safety on entry files (`SKILL.md` / `<name>.md`), safety-only on companion
+  files (`references/*`, `scripts/*`), or full-folder review when given a directory.
 - **`skill_hash`** (`@ask_hook`, wired as a `post_hooks` entry) fires after `skill_lint`
   and does two things:
   - **Audit** — every outcome (PASS *and* FAIL) is appended to a durable review log,
     the persistent report of a review (the terminal print is ephemeral). See the audit
     trail below.
-  - **Record** — the verdict (`PASS` *or* `FAIL`) is hashed and written to the store of
+  - **Record** — each file's verdict (`PASS` *or* `FAIL`) is hashed and written to the store of
     the skill's trust domain. The skill file is never mutated — the verdict is bound to
     the hash by being recorded together. A `FAIL` record carries the reasoning so the
-    trust gate fails fast on repeat declarations of the same failing content.
+    trust gate fails fast on repeat accesses to the same failing content.
 
-At runtime the **trust gate** checks each catalog entry against its store:
+At runtime the **trust gate** checks each catalog entry's entry file (`<name>.md` or
+`<name>/SKILL.md`) against its store, and checks each companion file lazily when
+accessed via `read` or `run`:
 
 - **Failed** (hash matches a recorded `FAIL` verdict) → blocked in every non-`off` mode
   with the stored reasoning; the review is *not* re-run while the content hash matches
   (fail fast). Editing the skill changes the hash and re-opens review.
 - **Tampered** (hash differs from a record):
   - `enforce` / `warn` → blocked.
-  - `lint` → kept in the catalog, but declaring it triggers `skill_lint`: `PASS`
-    re-approves the changed content; `FAIL` records the verdict and drops it (below).
+  - `lint` → kept in the catalog; accessing it via `skill://` triggers `skill_lint` on
+    that file (`PASS` re-approves; `FAIL` caches `FAIL` and blocks the tool call).
 - **Unapproved** (no record):
-  - `enforce` (default) → blocked from the catalog.
+  - `enforce` (default) → blocked from the catalog (and companion files blocked on `skill://`).
   - `warn` → noted (`not yet reviewed; allowed (advisory)`) and kept.
-  - `lint` → noted and kept, but the **triggered review** below becomes enforceable: a
-    `skill_lint` FAIL verdict drops the skill from the current turn's skillset.
+  - `lint` → noted and kept; accessing the entry or a companion file via `skill://` triggers
+    `skill_lint` once for that file (`PASS` approves and returns/runs it; `FAIL` blocks it).
 - The gate degrades to `lint` while *no* review store exists yet (a fresh checkout),
   and fails open with a console note if it ever errors.
-
-**Triggered review** (all modes): when a declaration names a catalog-visible skill whose
-content is not trusted, `skill_lint` runs for it right after the declaration and
-`skill_hash` records the verdict (PASS or FAIL) as usual. Content matching a recorded
-FAIL verdict fails fast with the stored reason instead of re-running. In `warn` mode (and
-while bootstrapped in `lint` mode before any store exists) a FAIL only prints a note; in
-`lint` mode a FAIL drops the name from the live `<skillset>` block for that turn
-(console note + `SKILL_LINT_DROPPED` journal event) and the FAIL record makes later
-declarations of the same content fail fast. The raw declaration span is left intact as
-the faithful record of what was declared.
 
 Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"lint"` | `"off"`.
 

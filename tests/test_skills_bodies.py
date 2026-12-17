@@ -1,19 +1,21 @@
-"""Slice 3 tests: skill body injection — whitelist tiers (agent/state) and the
-task tier (<skillset> declarations), silent projection, and cache properties.
+"""Tests for skill:// body loading, reference reading, script execution,
+TTL expiry, and custom_skills_dir runtime resolution.
 
-Contract source: .scratch/skills-design.md — §7 (body loading), §8 (lifecycle,
-tier table, silent projection), §10 (cache table). All fixtures are hermetic
-(temp skill dirs via extension config); nothing here reads the real
-assets/skills or the user's home directory.
+All fixtures are hermetic temp directories; nothing reads real assets/skills or ~.
 """
 import asyncio
+import json
+import os
 import tempfile
 import unittest
 from pathlib import Path
 
+import ask
 from assets.agent import Agent
+from assets.context import AskContext
 from assets.core.blocks import tick_turn_blocks
-from assets.extensions.skills import _ACTIVE_HEADING
+from assets.core.skill_review import make_record, resolve_store, write_record
+from assets.core.skills import SKILL_EOF_MARKER
 
 
 def skill_file(name, version="1.0.0", body=None):
@@ -29,6 +31,7 @@ def skill_file(name, version="1.0.0", body=None):
         "license: MIT\n"
         "---\n"
         f"{body}\n"
+        f"{SKILL_EOF_MARKER}\n"
     )
 
 
@@ -84,10 +87,10 @@ class BodyFixtureMixin(unittest.TestCase):
         a.state_name = state_name
         a.states = {
             "s1": {"allowed_tools": ["read", "set_state"]},
-            "s2": {"allowed_tools": ["read", "set_state"]},
+            "s2": {"allowed_tools": ["read", "run", "set_state"]},
         }
         a.dynamic_states = {}
-        a.profile = {"tools": ["read", "set_state"]}
+        a.profile = {"tools": ["read", "run", "set_state"]}
         if profile_ext is not None:
             a.profile["extensions"] = profile_ext
         else:
@@ -100,324 +103,109 @@ class BodyFixtureMixin(unittest.TestCase):
         a._turn_count = 1
         return a
 
-    def active_exts(self, agent):
-        return agent.get_active_extensions()
+    def approve(self, file_path):
+        name, record = make_record(file_path)
+        store = resolve_store(file_path, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, name, record)
 
-    def sync(self, agent, msgs):
-        """The ask.py call-site pattern: every active extension reconciles history."""
-        for ext in self.active_exts(agent):
-            ext.sync_history(msgs, agent)
-
-    def declare(self, agent, msgs, content):
-        msg = {"id": f"ast_{len(msgs)}", "role": "assistant", "content": content,
-               "origin_state": agent.state_name, "gc": False}
-        for ext in self.active_exts(agent):
-            ext.on_assistant_message(msg, agent)
-        msgs.append(msg)
-        return msg
-
-    def payload(self, agent, msgs):
-        base = {"role": "system", "content": "Base"}
-        return asyncio.run(agent.get_api_payload([base] + msgs, {}, interactive=True))
-
-    def wire_texts(self, payload):
-        out = []
-        for m in payload["messages"]:
-            c = m.get("content")
-            if isinstance(c, str):
-                out.append(c)
-            elif isinstance(c, list):
-                out.append(str(c))
-        return "\n".join(out)
+    def run_tool(self, agent, name, args):
+        return asyncio.run(ask._run_tool(
+            {"id": f"call_{name}", "function": {"name": name, "arguments": json.dumps(args)}},
+            agent.ctx, agent, [],
+        ))
 
 
-class TaskTierBodyTests(BodyFixtureMixin):
-    def test_declaration_body_on_wire_next_payload(self):
-        self.write_skill("alpha", body="ALPHA-DECLARED-BODY")
+class SkillToolExecutionTests(BodyFixtureMixin):
+    def test_read_skill_entry_strips_frontmatter_and_expires_after_ttl(self):
+        p = self.write_skill("alpha", body="ALPHA-LOADED-BODY")
+        self.approve(p)
         agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "Planning. <skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        payload = self.payload(agent, msgs)
-        texts = self.wire_texts(payload)
-        self.assertIn(_ACTIVE_HEADING, texts)
-        self.assertIn("ALPHA-DECLARED-BODY", texts)
-        # rides the context_snapshot wire shape (driver-agnostic)
-        roles = [m.get("role") for m in payload["messages"]]
-        self.assertIn("tool", roles)
-        snap_tool = next(m for m in payload["messages"]
-                         if m.get("role") == "tool" and m.get("name") == "context_snapshot")
-        self.assertIn("ALPHA-DECLARED-BODY", snap_tool["content"])
+        tool_msg = self.run_tool(agent, "read", {"target": "skill://alpha"})
+        self.assertIn("=== ACTIVE SKILL: alpha ===", tool_msg["content"])
+        self.assertIn("ALPHA-LOADED-BODY", tool_msg["content"])
+        self.assertNotIn("version: 1.0.0", tool_msg["content"])
+        self.assertNotIn(SKILL_EOF_MARKER, tool_msg["content"])
+        self.assertEqual(tool_msg["blocks"][0]["ttl"], 3)
+        self.assertIn("SKILL_ACTIVATED", agent.ctx.journal.names())
 
-    def test_only_latest_declaration_injects(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        self.write_skill("beta", body="BETA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.declare(agent, msgs, "<skillset>beta</skillset>")
-        self.sync(agent, msgs)
-        texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertIn("BETA-BODY", texts)
-        self.assertNotIn("ALPHA-BODY", texts)
-
-    def test_same_set_supersession_wire_unchanged(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        snap_id = snapshot["id"]
-        length_after_first = len(msgs)
-        # supersede with the SAME set
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        # no new snapshot appended, none expired — wire untouched (prefix stable)
-        self.assertEqual(len(msgs), length_after_first + 1)  # only the new declaration msg
-        snapshots = [m for m in msgs if m.get("extension") == "skills"]
-        self.assertEqual(len(snapshots), 1)
-        self.assertEqual(snapshots[0]["id"], snap_id)
-        self.assertFalse(snapshots[0]["blocks"][0]["expired"])
-
-    def test_different_set_supersession_mutation_confined(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        self.write_skill("beta", body="BETA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        old_snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        before = [(m["id"], m.get("content")) for m in msgs]
-        # supersede with a DIFFERENT set
-        self.declare(agent, msgs, "<skillset>beta</skillset>")
-        self.sync(agent, msgs)
-        # older messages' content unchanged (mutation confined to the tail)
-        after = [(m["id"], m.get("content")) for m in msgs[:len(before)]]
-        self.assertEqual(before, after)
-        # old snapshot expired, new one appended
-        self.assertTrue(old_snapshot["blocks"][0]["expired"])
-        live = [m for m in msgs if m.get("extension") == "skills" and not m["blocks"][0]["expired"]]
-        self.assertEqual(len(live), 1)
-        self.assertEqual(live[0]["skill_names"], ["beta"])
-        # wire: new set only, no markers anywhere
-        texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertIn("BETA-BODY", texts)
-        self.assertNotIn("ALPHA-BODY", texts)
-        self.assertNotIn("[Output expired]", texts)
-
-    def test_expiry_silent_removal_no_markers(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        decl = self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        # tick the declaration past its TTL (default 3)
+        history = [
+            {"id": "sys", "role": "system", "content": "Base"},
+            {"id": "ast_1", "role": "assistant", "content": "", "tool_calls": [{"id": "call_read", "function": {"name": "read"}}]},
+            tool_msg,
+        ]
         for _ in range(3):
-            tick_turn_blocks(msgs, agent.state_name)
-        self.sync(agent, msgs)
-        texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertNotIn("ALPHA-BODY", texts)
-        self.assertNotIn("ACTIVE SKILLS", texts)
-        # silent: no tombstone of any kind
-        self.assertNotIn("[Output expired]", texts)
-        self.assertNotIn("[Output deferred", texts)
-        # the expired snapshot block is marked expired in history (projection drops it)
-        snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        self.assertTrue(snapshot["blocks"][0]["expired"])
-        # journaled as a removal, not an error
-        self.assertIn("SKILL_BODIES_REMOVED", agent.ctx.journal.names())
+            tick_turn_blocks(history, agent.state_name)
+        payload = asyncio.run(agent.get_api_payload(history, {}, interactive=True))
+        self.assertEqual(payload["messages"][2]["content"], "[Output expired]")
 
-    def test_empty_declaration_no_body(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
+    def test_plain_filesystem_read_unaffected_for_unapproved_skill(self):
+        self.approve(self.write_skill("alpha"))
+        bad = self.write_skill("broken", body="UNREVIEWED-SECRET")
         agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset></skillset>")
-        self.sync(agent, msgs)
-        texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertNotIn("ALPHA-BODY", texts)
-        self.assertNotIn("ACTIVE SKILLS", texts)
-        self.assertFalse(any(m.get("extension") == "skills" for m in msgs))
+        res_plain = self.run_tool(agent, "read", {"target": str(bad)})
+        self.assertIn("UNREVIEWED-SECRET", res_plain["content"])
+        res_skill = self.run_tool(agent, "read", {"target": "skill://broken"})
+        self.assertIn("not available", res_skill["content"])
 
-    def test_gc_declaration_removes_bodies(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
+    def test_folder_reference_and_script_execution_and_traversal_blocked(self):
+        d = self.write_folder_skill("gamma", ref_content="REF-CONTENT")
+        (d / "scripts" / "helper.sh").write_text("#!/bin/sh\necho SCRIPT:$1\n")
+        self.approve(d / "SKILL.md")
+        self.approve(d / "references" / "secret.md")
+        self.approve(d / "scripts" / "helper.sh")
+        agent = self.make_agent(state_name="s2")
+
+        ref_msg = self.run_tool(agent, "read", {"target": "skill://gamma/references/secret.md"})
+        self.assertEqual(ref_msg["content"], "REF-CONTENT")
+        self.assertIn("SKILL_REFERENCE_READ", agent.ctx.journal.names())
+
+        bad_ref = self.run_tool(agent, "read", {"target": "skill://gamma/../../etc/passwd"})
+        self.assertIn("Invalid skill companion path", bad_ref["content"])
+
+        bad_chain = self.run_tool(agent, "run", {"command": "skill://gamma/scripts/helper.sh hi && echo PWN"})
+        self.assertIn("not allowed", bad_chain["content"])
+
+        # Stub evaluator & user confirmation for run_handler
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        run_mod.dispatch_evaluator = _pass_eval
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+
+        run_msg = self.run_tool(agent, "run", {"command": "skill://gamma/scripts/helper.sh ok"})
+        self.assertIn("SCRIPT:ok", run_msg["content"])
+        self.assertIn("SKILL_SCRIPT_RUN", agent.ctx.journal.names())
+
+    def test_custom_skills_dir_from_context_is_honored(self):
+        alt_custom = self.root / "alt_custom"
+        alt_custom.mkdir()
+        p = self.write_skill("alt", where=alt_custom, body="ALT-CUSTOM-BODY")
+        name, record = make_record(p)
+        write_record(alt_custom / "reviews.json", name, record)
+
         agent = self.make_agent()
-        msgs = []
-        decl = self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        decl["gc"] = True  # user gc's the declaring message
-        self.sync(agent, msgs)
-        snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        self.assertTrue(snapshot["blocks"][0]["expired"])
-        texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertNotIn("ALPHA-BODY", texts)
+        agent.profile["extensions"]["skills"] = {"builtin_dir": str(self.builtin)}
+        agent.ctx.custom_skills_dir = alt_custom
+        res = self.run_tool(agent, "read", {"target": "skill://alt"})
+        self.assertIn("ALT-CUSTOM-BODY", res["content"])
 
-    def test_missing_body_file_note_no_crash(self):
-        # Fresh-scan semantics: a body deleted after declaration leaves the
-        # catalog on the next sync, so the skill degrades to a catalog-miss
-        # note — graceful, no crash, and the body is never injected.
-        path = self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")  # scanned while present
-        path.unlink()
-        self.sync(agent, msgs)
-        snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        self.assertIn("'alpha' is not in the skill catalog", snapshot["content"])
-        texts = self.wire_texts(self.payload(agent, msgs))
-        self.assertNotIn("ALPHA-BODY", texts)
-
-    def test_cache_property_identical_payloads(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        p1 = self.payload(agent, msgs)
-        # another sync cycle with an unchanged set: must be a no-op
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        # rebuild from the same base history (minus the second declaration's
-        # effect on the snapshot): consecutive builds with an unchanged set are identical
-        p2 = self.payload(agent, msgs)
-        msgs.pop()  # the second declaration changes history only by its presence
-        p3 = self.payload(agent, msgs)
-        contents = lambda p: [m.get("content") for m in p["messages"]]
-        self.assertEqual(contents(p1), contents(p3))
-        # and the snapshot itself was never duplicated or expired
-        snapshots = [m for m in msgs if m.get("extension") == "skills"]
-        self.assertEqual(len(snapshots), 1)
-        self.assertFalse(snapshots[0]["blocks"][0]["expired"])
-        self.assertIsNotNone(p2)  # build remained valid throughout
-
-    def test_journal_events(self):
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        activated = [e for e in agent.ctx.journal.events if e[0] == "SKILL_ACTIVATED"]
-        self.assertEqual(len(activated), 1)
-        self.assertEqual(activated[0][1]["names"], ["alpha"])
-        self.assertFalse(activated[0][1]["replacement"])
-        # removal path
-        for _ in range(3):
-            tick_turn_blocks(msgs, agent.state_name)
-        self.sync(agent, msgs)
-        removed = [e for e in agent.ctx.journal.events if e[0] == "SKILL_BODIES_REMOVED"]
-        self.assertEqual(len(removed), 1)
-        self.assertEqual(removed[0][1]["names"], ["alpha"])
-
-
-class SpinnerVisibilityTests(BodyFixtureMixin):
-    """Regression: the spinner suffix must track BODY visibility, not the
-    declaration tag. Reported bug: a declared skill whose body has dropped
-    (it left the catalog mid-session) still showed as "active" in the spinner.
-
-    Exercises the real ask.py ordering: declare -> sync_history (which builds
-    the body snapshot) -> _skillset_spinner_suffix, per turn.
-    """
-
-    def test_spinner_tracks_body_not_declaration_when_skill_leaves_catalog(self):
-        from assets.extensions.skills import _skillset_spinner_suffix
-        path = self.write_skill("alpha", body="ALPHA-BODY")
-        self.write_skill("beta", body="BETA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        # Turn 1: declare both. sync loads both bodies.
-        self.declare(agent, msgs, "Plan. <skillset>alpha, beta</skillset>")
-        self.sync(agent, msgs)
-        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[alpha, beta]")
-
-        # Turn 2: alpha leaves the catalog (removed / trust-blocked). After
-        # sync its body is gone from the wire; the spinner must drop alpha too.
-        path.unlink()
-        self.sync(agent, msgs)
-        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[beta]")
-        # the declaration block still lists alpha (frozen metadata) — the
-        # point of the fix is that the spinner no longer trusts it.
-        decl = [b for m in msgs for b in (m.get("blocks") or [])
-                if isinstance(b, dict) and b.get("type") == "skillset"]
-        self.assertIn("alpha", decl[0]["skill_names"])
-
-        # Turn 3: beta also leaves — nothing loaded, spinner silent.
-        (self.root / "builtin" / "beta.md").unlink()
-        self.sync(agent, msgs)
-        self.assertEqual(_skillset_spinner_suffix(msgs), "")
-
-    def test_spinner_empty_after_declaration_expires(self):
-        from assets.extensions.skills import _skillset_spinner_suffix
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)
-        self.assertEqual(_skillset_spinner_suffix(msgs), " | Skillset \\[alpha]")
-        # tick the declaration past its TTL; sync drops the body silently.
-        for _ in range(3):
-            tick_turn_blocks(msgs, agent.state_name)
-        self.sync(agent, msgs)
-        self.assertEqual(_skillset_spinner_suffix(msgs), "")
-
-    def test_snapshot_records_loaded_names_subset_of_declared(self):
-        # _sync_bodies stamps loaded_names = the names that actually got a body
-        # section; declared-but-unloaded names are omitted.
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha, ghost</skillset>")  # ghost: never valid
-        self.sync(agent, msgs)
-        snapshot = next(m for m in msgs if m.get("extension") == "skills")
-        self.assertEqual(snapshot["skill_names"], ["alpha"])  # ghost dropped at declaration
-        self.assertEqual(snapshot["loaded_names"], ["alpha"])
-
-
-class ResilienceTests(BodyFixtureMixin):
-    def test_missing_dirs_declaration_and_whitelist_no_crash(self):
-        missing = str(self.root / "does-not-exist")
-        agent = self.make_agent(skills_config={
-            "builtin_dir": missing, "custom_dir": missing, "whitelist": ["alpha"],
-        })
-        msgs = []
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        self.sync(agent, msgs)  # declaration name unknown -> empty set -> no body
-        system = self.payload(agent, msgs)["messages"][0]["content"]
-        self.assertIn("Whitelist notes:", system)
-        self.assertIn("'alpha' matched no skills", system)
-        self.assertNotIn("ACTIVE SKILLS", self.wire_texts(self.payload(agent, msgs)))
-
-    def test_sync_on_empty_history_no_op(self):
-        self.write_skill("alpha")
-        agent = self.make_agent()
-        msgs = []
-        self.sync(agent, msgs)
-        self.assertEqual(msgs, [])
-        self.sync(agent, msgs)  # twice: still inert
-
-    def test_snapshot_inserted_before_trailing_user(self):
-        # mirrors sync_context_snapshots' rule: an unanswered user query stays final
-        self.write_skill("alpha", body="ALPHA-BODY")
-        agent = self.make_agent()
-        msgs = [{"role": "user", "content": "do the thing"}]
-        self.declare(agent, msgs, "<skillset>alpha</skillset>")
-        # simulate: declaration, then a new user turn arrives before sync
-        msgs.append({"role": "user", "content": "next question"})
-        self.sync(agent, msgs)
-        self.assertEqual(msgs[-1]["role"], "user")
-        self.assertTrue(any(m.get("extension") == "skills" for m in msgs[:-1]))
-
-
-class HookPlumbingTests(BodyFixtureMixin):
-    def test_base_extension_sync_history_is_noop(self):
-        self.write_skill("alpha")
-        agent = self.make_agent(profile_ext={"scratch": {}})
-        msgs = [{"role": "user", "content": "hi"}]
-        # the ask.py call-site pattern with an agent that has no skills extension
-        for ext in agent.get_active_extensions():
-            ext.sync_history(msgs, agent)
-        self.assertEqual(len(msgs), 1)  # nothing appended, nothing mutated
-        self.assertFalse(hasattr(agent, "_skills_catalog_cache") and
-                         agent._skills_catalog_cache)  # no skills scan ran
+        # AskContext picks up custom_skills_dir from config.json
+        orig_home = os.environ.get("HOME")
+        try:
+            os.environ["HOME"] = str(self.root)
+            data_dir = self.root / ".local" / "share" / "ask"
+            data_dir.mkdir(parents=True)
+            (data_dir / "config.json").write_text(json.dumps({"providers": {}, "custom_skills_dir": str(alt_custom)}))
+            ctx = AskContext()
+            self.assertEqual(ctx.custom_skills_dir, alt_custom)
+        finally:
+            if orig_home is None:
+                os.environ.pop("HOME", None)
+            else:
+                os.environ["HOME"] = orig_home
 
 
 if __name__ == "__main__":

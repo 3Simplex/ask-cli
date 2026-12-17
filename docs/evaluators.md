@@ -127,7 +127,7 @@ ask -e gold_star_eval "my_session_name" --feedback "The agent missed a step"
 | --- | --- | --- | --- |
 | gold_star_eval | unstructured | False | Reviews an agent session log and scores it against a 5-criterion rubric. |
 | security_watcher | boolean | False | Audits shell commands for privilege escalation, destructive ops, or obfuscation. |
-| skill_lint | boolean | False | Reviews a skill file's description quality and safety; on PASS a post-hook hashes and records it. |
+| skill_lint | boolean | False | Reviews a skill, companion file, or skill folder for clarity and safety; a post-hook audits and records verdicts. |
 | state_guard | boolean | True | Determines if the agent is allowed to enter a specific state. |
 <!-- END GENERATED -->
 
@@ -135,6 +135,6 @@ ask -e gold_star_eval "my_session_name" --feedback "The agent missed a step"
 
 | Hook | Purpose |
 | --- | --- |
-| skill_hash | Records skill-review outcomes: audits every verdict to a durable log, and on PASS hashes the content and writes the review record to its trust-domain store. |
+| skill_hash | Records skill-review outcomes: audits every verdict to a durable log and writes per-file trust records. |
 | webhook_notify | Sends evaluator results to a Discord webhook as an embed. |
 <!-- END GENERATED -->
