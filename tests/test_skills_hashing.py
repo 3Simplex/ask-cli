@@ -178,19 +178,31 @@ class SymlinkEscapeTests(unittest.TestCase):
 
 
 class RecordStabilityTests(unittest.TestCase):
-    def test_python_interpreter_hash_still_matches_its_record(self):
-        """The bundled single-file skill has no shebang, so normalization
-        must leave its hash untouched and its committed record valid."""
+    def test_shipped_skills_hashes_match_developer_store(self):
+        """Every shipped skill in assets/skills/ must match its committed developer record."""
         checkout = Path(__file__).resolve().parent.parent
-        skill = checkout / "assets" / "skills" / "python-interpreter.md"
-        store = checkout / "assets" / "skills" / "reviews.json"
-        if not skill.is_file():
+        skills_dir = checkout / "assets" / "skills"
+        if not skills_dir.is_dir():
             self.skipTest("checkout assets/skills not available in this environment")
-        if not store.is_file():
-            self.skipTest("developer review store not available in this environment")
+        res = _scan(skills_dir, skills_dir / "__no_custom__")
+        if not res.skills:
+            return
+        store = skills_dir / "reviews.json"
+        self.assertTrue(store.is_file(), "shipped skills exist without assets/skills/reviews.json")
         records = json.loads(store.read_text())
-        self.assertIn("python-interpreter", records)
-        self.assertEqual(content_hash(skill), records["python-interpreter"]["hash"])
+        for skill in res.skills:
+            if getattr(skill, "is_folder", False):
+                files = [
+                    (f"{skill.name}/{c.relative_to(skill.root).as_posix()}", c)
+                    for c in sorted(skill.root.rglob("*"), key=lambda p: p.relative_to(skill.root).as_posix())
+                    if c.is_file()
+                ]
+            else:
+                files = [(skill.name, skill.path)]
+            for key, fpath in files:
+                self.assertIn(key, records)
+                self.assertEqual(content_hash(fpath), records[key]["hash"])
+                self.assertEqual(records[key].get("verdict"), "PASS")
 
 
 if __name__ == "__main__":

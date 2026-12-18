@@ -15,10 +15,12 @@ in `config.json`), alongside append-only `.jsonl` audit journals:
   "messages": [...],
   "dynamic_states": {},
   "tombstoned_states": {},
-  "media_permissions": {}
+  "media_permissions": {},
+  "skill_sandbox_binds": {}
 }
 ```
 
 Resume a session with `ask -c LAST` or `ask -c <session_name>`. Attach media on the
 CLI with repeatable `-m` / `--media <path_or_url>`; per-session `"auto"` multimodal
-approvals are persisted in `"media_permissions"` across `-c` resumes.
+approvals are persisted in `"media_permissions"`, and `-s` custom-skill bind-mount
+approvals are persisted in `"skill_sandbox_binds"` across `-c` resumes.

@@ -807,7 +807,11 @@ class Agent:
 
         tools = []
         if interactive:
-            for name, entry in TOOL_REGISTRY.items():
+            for name, entry in [
+                (t_name, TOOL_REGISTRY[t_name])
+                for t_name in dict.fromkeys(tools_whitelist)
+                if t_name in TOOL_REGISTRY
+            ]:
                 if name in tools_whitelist:
                     # Deep copy the schema so we don't pollute the global registry
                     schema = copy.deepcopy(entry["schema"])

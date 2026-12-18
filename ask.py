@@ -777,6 +777,8 @@ async def main():
                     internal_msgs = loaded.get("messages", [])
                     if "media_permissions" in loaded and isinstance(loaded["media_permissions"], dict):
                         ctx.media_permissions = dict(loaded["media_permissions"])
+                    if "skill_sandbox_binds" in loaded and isinstance(loaded["skill_sandbox_binds"], dict):
+                        ctx.skill_sandbox_binds = dict(loaded["skill_sandbox_binds"])
                     if "context_hashes" in loaded and isinstance(loaded["context_hashes"], dict):
                         agent._last_context_hashes = dict(loaded["context_hashes"])
                     if internal_msgs and agent.gc_active():
@@ -865,7 +867,7 @@ async def main():
 
     with open(latest_file, 'w') as f:
         # Save the model to the thread state
-        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
+        json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "skill_sandbox_binds": getattr(ctx, "skill_sandbox_binds", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
 
     turn_count = 0
 
@@ -1160,14 +1162,14 @@ async def main():
 
             # Persist state alongside messages
             with open(latest_file, 'w') as f:
-                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
+                json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "skill_sandbox_binds": getattr(ctx, "skill_sandbox_binds", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
 
             console.print("[bold green]✅ Tools completed.[/bold green]\n")
             continue
 
         # 4. IF NO TOOLS, SAVE FINAL STATE AND BREAK
         with open(latest_file, 'w') as f:
-            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
+            json.dump({ "provider": ctx.active_provider_name, "model": ctx.config.get("model"), "state": agent.state_name, "tokens": ctx.current_tokens, "messages": internal_msgs, "dynamic_states": agent.dynamic_states, "tombstoned_states": getattr(agent, "tombstoned_states", {}), "media_permissions": getattr(ctx, "media_permissions", {}), "skill_sandbox_binds": getattr(ctx, "skill_sandbox_binds", {}), "context_hashes": getattr(agent, "_last_context_hashes", {}) }, f, indent=2)
         break
 
 if __name__ == "__main__":

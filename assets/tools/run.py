@@ -2,6 +2,7 @@
 import re
 import asyncio
 import sys
+import shlex
 from rich.panel import Panel
 from rich.console import Console
 
@@ -25,6 +26,7 @@ async def run_handler(ctx, agent, args, internal_msgs=None):
     cmd = args.get("command", "")
     if not cmd:
         return "Error: No command provided."
+    sandbox_ro_binds = args.pop("_sandbox_ro_binds", None) or []
 
     # Dynamically grab the evaluator name (allows users to override via config)
     eval_name = defaults.get(ctx.config, "default_evaluator")
@@ -62,7 +64,10 @@ async def run_handler(ctx, agent, args, internal_msgs=None):
     try:
         if defaults.get(ctx.config, "use_sandbox_default"):
             cmd_escaped = cmd.replace("'", "'\\''")
-            cmd = f"bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /home --tmpfs /root --tmpfs /tmp --unshare-all --die-with-parent -- sh -c '{cmd_escaped}'"
+            bind_flags = ""
+            for src, dst in sandbox_ro_binds:
+                bind_flags += f" --ro-bind {shlex.quote(str(src))} {shlex.quote(str(dst))}"
+            cmd = f"bwrap --ro-bind / / --dev /dev --proc /proc --tmpfs /home --tmpfs /root --tmpfs /tmp{bind_flags} --unshare-all --die-with-parent -- sh -c '{cmd_escaped}'"
 
         process = await asyncio.create_subprocess_shell(
             cmd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT

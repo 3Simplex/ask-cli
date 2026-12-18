@@ -1,10 +1,9 @@
-"""Skills system slice 1: frontmatter parsing, structural validation,
-discovery (single-file + folder), override resolution with staleness
-warnings, catalog contents, and content hashing.
+"""Skills discovery and validation: frontmatter parsing, structural validation,
+single-file + folder discovery, override resolution with staleness warnings,
+catalog contents, and content hashing.
 
-Contract source: .scratch/skills-design.md (§2 format, §3 storage/overrides,
-§14 scanner responsibilities). Tests are offline and inject their own skills
-roots; the ShippedExamples class is the one fixture that scans the real
+Contract source: docs/skills.md. Tests are offline and inject their own
+skills roots; the ShippedExamples class is the one fixture that scans the real
 assets/skills/ examples shipped with this slice.
 """
 import os
@@ -347,17 +346,33 @@ class DefaultsAndResolution(unittest.TestCase):
 
 
 class ShippedExamples(unittest.TestCase):
-    """The skills shipped in assets/skills/ must scan clean."""
+    """Any skills shipped in assets/skills/ must scan clean."""
 
     def test_examples_scan_valid(self):
         skills_dir = Path(__file__).resolve().parent.parent / "assets" / "skills"
         res = scan_skills(builtin_dir=skills_dir, custom_dir=skills_dir / "__no_custom__")
         self.assertEqual(res.notes, [])
-        # The placeholder skills were removed pending the finished feature;
-        # the directory ships empty. When a real skill lands here, extend
-        # this test to assert its scan shape (single-file vs folder, root
-        # paths, attribution fields).
-        self.assertEqual([s.name for s in res.skills], [])
+
+        expected_names = []
+        if skills_dir.is_dir():
+            expected_names = sorted(
+                [p.stem for p in skills_dir.iterdir() if p.is_file() and p.suffix == ".md"]
+                + [p.name for p in skills_dir.iterdir() if p.is_dir() and (p / "SKILL.md").is_file()]
+            )
+
+        self.assertEqual([s.name for s in res.skills], expected_names)
+        for skill in res.skills:
+            self.assertTrue(skill.valid)
+            self.assertEqual(skill.source, "builtin")
+            self.assertTrue(skill.description)
+            self.assertIsNotNone(skill.path)
+            self.assertTrue(skill.path.is_file())
+            if skill.is_folder:
+                self.assertEqual(skill.root, skills_dir / skill.name)
+                self.assertEqual(skill.path, skill.root / "SKILL.md")
+            else:
+                self.assertIsNone(skill.root)
+                self.assertEqual(skill.path, skills_dir / f"{skill.name}.md")
 
 
 if __name__ == "__main__":

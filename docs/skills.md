@@ -75,6 +75,9 @@ The **skills extension** (`@ask_extension(name="skills")`, subclassing
    - `read(target="skill://<name>")` loads the skill's entry file (`SKILL.md` or `<name>.md`) and journals `SKILL_ACTIVATED`.
    - `read(target="skill://<name>/references/<file>")` reads a companion reference file inside a folder skill (`SKILL_REFERENCE_READ`).
    - `run(command="skill://<name>/scripts/<script> [args...]")` executes a bundled script (`SKILL_SCRIPT_RUN`, still subject to `security_watcher` / confirmation / `bwrap`, with shell chaining disabled).
+     When `-s` (`--sandbox`) is active and a custom skill folder would be hidden by
+     `bwrap`'s `--tmpfs` (`/home`, `/root`, `/tmp`), the user is prompted once per
+     session for a read-only bind mount unless `"sandbox_bind": true | false` is configured.
    - Loaded skill reads default to `declaration_ttl` turns (default `3`, configurable) before expiring to `[Output expired]`.
    - Re-reading an already-active unchanged `skill://` target resets its TTL in place without duplicating the body in history (editing the file expires the stale copy and loads the updated content).
    - Catalog entries display `[trusted]`, `[unreviewed]`, or `[tampered]` badges, and active loaded reads show remaining turns in the CLI spinner (`| Skills [<target>: Nt]`).
@@ -93,7 +96,8 @@ A **whitelist** (`"whitelist": ["name", "path/to/dir", …]` in the extension co
 agent or a state) is an allow-list filter: only the named skills (and every catalog
 skill under any listed directory, at any depth) appear in the catalog and are
 accessible via `skill://`. A state-level whitelist replaces the agent-level list
-(same replacement semantics as `allowed_tools`). `"whitelist_mode": "hide"` (default)
+(same replacement semantics as `allowed_tools`). `"whitelist": "*"` (or `["*"]`)
+allows all catalog skills without filtering. `"whitelist_mode": "hide"` (default)
 drops non-whitelisted skills entirely; `"visible"` shows them in the catalog but
 rejects `skill://` calls for them. An absent or empty whitelist (`[]`) means no filtering;
 a non-empty whitelist that matches nothing exposes zero skills.

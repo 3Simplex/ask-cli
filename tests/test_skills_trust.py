@@ -3,9 +3,8 @@ the enforce/warn/lint/off policies, the no-store bootstrap, folder-hash
 consistency, the gate's effect on the catalog / declaration / whitelist
 paths, and the lint mode's triggered-review drop.
 
-Contract source: .scratch/skills-design.md §11 (trust & approval). All
-fixtures are hermetic (temp dirs via extension config); nothing reads the
-real assets/skills or ~.
+Contract source: docs/skills.md (Trust & review). All fixtures are hermetic
+(temp dirs via extension config); nothing reads the real assets/skills or ~.
 """
 import asyncio
 import json
@@ -491,6 +490,28 @@ class CatalogGateIntegrationTests(TrustFixture):
         res = self._read_skill(agent, "skill://beta")
         self.assertIn("ACTIVE SKILL: beta", res["content"])
         self.assertFalse(any(e[0] == "SKILL_LINT_DROPPED" for e in agent.ctx.journal.events))
+
+    def test_warn_and_enforce_block_tampered_companion_file(self):
+        d = self.write_folder_skill("gamma")
+        self.approve(d / "SKILL.md")
+        self.approve(d / "references" / "r.md")
+        (d / "references" / "r.md").write_text("TAMPERED REFERENCE")
+
+        for mode in ("warn", "enforce"):
+            with self.subTest(mode=mode):
+                agent = self._agent(trust=mode)
+                agent.ctx.driver = object()
+                res = self._read_skill(agent, "skill://gamma/references/r.md")
+                self.assertTrue(res["content"].startswith("Error:"), res["content"])
+                self.assertIn("tampered", res["content"])
+                self.assertNotIn("TAMPERED REFERENCE", res["content"])
+
+        # Unapproved companion in enforce distinguishes its error message from tampered
+        (d / "references" / "new.md").write_text("NEW UNAPPROVED")
+        agent_enf = self._agent(trust="enforce")
+        res_new = self._read_skill(agent_enf, "skill://gamma/references/new.md")
+        self.assertIn("has no approved review record", res_new["content"])
+        self.assertNotIn("tampered", res_new["content"])
 
     def test_lint_mode_keeps_passed_trigger(self):
         self._fake_lint("PASS")

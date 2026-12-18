@@ -1,7 +1,7 @@
 """skill_lint: reviews a skill's SUBSTANCE — description quality and safety.
 
-Design: .scratch/skills-design.md §5 — the division of responsibility is
-"scanner = structure, evaluator = substance, hook = hash".
+Documentation: docs/skills.md (Trust & review). The division of
+responsibility is "scanner = structure, evaluator = substance, hook = hash".
 
 Supports:
   - Skill entry files (<name>.md or SKILL.md): checks EOF marker, size limit,
@@ -73,7 +73,7 @@ async def skill_lint_handler(ctx, agent, input_data, eval_msgs, config):
     if not skill_path:
         return EvalResult(status="FAIL", reasoning="No skill path provided.")
 
-    p = Path(skill_path)
+    p = Path(skill_path).expanduser()
     if p.is_dir():
         return await _review_folder(ctx, p, config)
     _, skill_root = record_key(p)

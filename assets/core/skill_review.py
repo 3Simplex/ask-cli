@@ -1,16 +1,15 @@
-"""Skill review-record store management (skills system, slice 4).
+"""Skill review-record store management.
 
-Design: .scratch/skills-design.md — §4 (review records & trust domains, the
-separation rule), §4.1 (record structure), §5 (review pipeline).
+Documentation: docs/skills.md (Trust & review).
 
-Two stores, one per trust domain, NEVER mixed (§4):
+Two stores, one per trust domain, NEVER mixed:
   - Developer store: <builtin skills dir>/reviews.json — validates
     developer-shipped content only (assets/skills/).
   - User store: <custom skills dir>/reviews.json — validates
     user-originating content only (~/.local/share/ask/skills/).
 
 A review record binds a verdict to a content hash by being recorded
-TOGETHER with it; the skill file itself is never mutated or stamped, so
+TOGETHER with it; the skill file is never mutated or stamped, so
 there is no stamp-then-hash ordering problem. An override of a bundled
 skill is user-originating: its record goes to the user store and never
 inherits the developer's approval (different content → different hash →
@@ -30,7 +29,7 @@ EVALUATOR_NAME = "skill_lint"
 EVALUATOR_VERSION = "1.0.0"
 STORE_FILENAME = "reviews.json"
 
-# Trust-gate policies (design §11). "enforce" blocks skills with no approved
+# Trust-gate policies (see docs/skills.md). "enforce" blocks skills with no approved
 # record AND tampered ones; "warn" blocks tampered ones but only notes the
 # unapproved (pure advisory); "lint" keeps tampered skills catalog-visible so
 # a declaration triggers skill_lint (PASS re-approves the changed content;
@@ -87,7 +86,7 @@ def _content_target(path):
 def _symlink_escapes(root, target_path, domain_root=None) -> bool:
     """True if a symlink under the skill's content unit resolves OUTSIDE it.
 
-    Developer-shipped skills must be self-contained (design §11): a symlink
+    Developer-shipped skills must be self-contained (docs/skills.md): a symlink
     pointing outside the skill folder binds the approval to content that lives
     outside the approved unit — that is rejected by the trust gate. For folder
     skills, every entry under the root is checked (references/, scripts/, and
@@ -196,7 +195,7 @@ def _builtin_dir_candidates() -> List[Path]:
 
 
 def resolve_store(skill_path, builtin_dir=None, custom_dir=None) -> Path:
-    """Return the reviews.json path for a skill's trust domain (§4 rules 1-6).
+    """Return the reviews.json path for a skill's trust domain (see docs/skills.md).
 
     Content under a built-in (developer) skills dir belongs to the DEVELOPER
     store; everything else — custom skills, overrides, anything from outside
@@ -217,7 +216,7 @@ def resolve_store(skill_path, builtin_dir=None, custom_dir=None) -> Path:
     if custom_dir is None:
         custom_dir = skills.default_custom_dir()
     else:
-        custom_dir = Path(custom_dir)
+        custom_dir = Path(os.path.expanduser(str(custom_dir)))
     return Path(custom_dir).resolve() / STORE_FILENAME
 
 
@@ -249,7 +248,7 @@ def write_record(store_path, skill_name: str, record: dict) -> None:
 def make_record(skill_path, verdict: str = "PASS", reasoning: str = "", skill_root=None) -> Tuple[str, dict]:
     """Build the review record for a skill file. Returns (record_key, record).
 
-    Record shape is design §4.1: hash, verdict, evaluator_version,
+    Record fields: hash, verdict, evaluator_version,
     reviewed_at, author, version (+ reasoning on a FAIL verdict). The skill
     file is only READ — never mutated — so hashing and authoring are
     decoupled. A FAIL record binds the verdict reasoning to the content hash
@@ -322,7 +321,7 @@ def trust_verdict(skill_path, skill_name=None, builtin_dir=None, custom_dir=None
 def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_dir=None):
     """Filter catalog entries by trust. Returns (kept_entries, notes).
 
-    Design §11: bundled skills ship pre-approved, so the runtime check for them
+    Bundled skills ship pre-approved, so the runtime check for them
     is a TAMPER check (hash vs the committed developer-store record). Custom
     skills need an approval record in the user store. "Block by default for
     unhashed skills" is enforced via mode="enforce".

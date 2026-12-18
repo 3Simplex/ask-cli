@@ -70,6 +70,10 @@
     "ttl": {
       "tools": []
     },
-    "skills": {}
+    "skills": {
+      "trust": "lint",
+      "grant": ["read"],
+      "whitelist": "*"
+    }
   }
 }

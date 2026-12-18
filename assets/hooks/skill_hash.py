@@ -1,7 +1,7 @@
 """skill_hash: post-evaluation hook for skill reviews.
 
-Design: .scratch/skills-design.md §4 (trust-domain separation), §4.1 (record
-shape), §5 (pipeline: evaluator reviews, hook hashes on PASS).
+Documentation: docs/skills.md (Trust & review: trust-domain separation,
+record shape, and the review/hashing pipeline).
 
 Two responsibilities, both post-review side effects:
 

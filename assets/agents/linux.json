@@ -56,6 +56,11 @@
     },
     "ttl": {
       "tools": []
+    },
+    "skills": {
+      "trust": "lint",
+      "grant": ["read"],
+      "whitelist": "*"
     }
   }
 }

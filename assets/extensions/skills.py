@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from assets.core.blocks import ContentBlock
+from assets.core import defaults
 from assets.core.registry import ask_extension
 from assets.core.skill_review import (
     DEFAULT_TRUST_MODE,
@@ -173,7 +174,11 @@ class SkillsExtension(BaseToolExtension):
             mode = "skills_only"
 
         grant_cfg = self.config.get("grant", self.config.get("grant_skills_only"))
-        if grant_cfg is True or (isinstance(grant_cfg, list) and tool_name in grant_cfg):
+        if (
+            grant_cfg is True
+            or (isinstance(grant_cfg, str) and grant_cfg.strip() == tool_name)
+            or (isinstance(grant_cfg, list) and tool_name in grant_cfg)
+        ):
             explicit_grant = True
         return mode, explicit_grant
 
@@ -210,17 +215,19 @@ class SkillsExtension(BaseToolExtension):
 
     def _builtin_dir(self) -> Optional[Path]:
         builtin = self.config.get("builtin_dir")
-        return Path(builtin) if isinstance(builtin, str) else None
+        if isinstance(builtin, str) and builtin.strip():
+            return Path(os.path.expanduser(builtin.strip()))
+        return None
 
     def _custom_dir(self, agent=None) -> Optional[Path]:
         custom = self.config.get("custom_dir")
-        if isinstance(custom, str):
-            return Path(custom)
+        if isinstance(custom, str) and custom.strip():
+            return Path(os.path.expanduser(custom.strip()))
         ctx = getattr(agent, "ctx", None)
         if ctx is not None:
             ctx_dir = getattr(ctx, "custom_skills_dir", None)
             if ctx_dir is not None:
-                return Path(ctx_dir)
+                return Path(os.path.expanduser(str(ctx_dir)))
             cfg = getattr(ctx, "config", None)
             if isinstance(cfg, dict) and isinstance(cfg.get("custom_skills_dir"), str) and cfg["custom_skills_dir"].strip():
                 return Path(os.path.expanduser(cfg["custom_skills_dir"].strip()))
@@ -237,7 +244,7 @@ class SkillsExtension(BaseToolExtension):
         even though a fresh scan ran.
         """
         skills_fp = tuple(
-            (s.name, s.version, s.source, str(s.path), s.valid, tuple(s.errors), getattr(s, "trust_status", ""))
+            (s.name, s.version, s.description, s.source, str(s.path), s.valid, tuple(s.errors), getattr(s, "trust_status", ""))
             for s in result.skills
         )
         return (skills_fp, tuple(result.notes))
@@ -413,8 +420,10 @@ class SkillsExtension(BaseToolExtension):
         raw = self.config.get("whitelist")
         if raw is None:
             return None, None, []
+        if isinstance(raw, str) and raw.strip() == "*":
+            return None, None, []
         if not isinstance(raw, list) or not all(isinstance(e, str) and e.strip() for e in raw):
-            _console_note("config 'whitelist' must be a list of names/paths; ignoring", once=True)
+            _console_note("config 'whitelist' must be '*' or a list of names/paths; ignoring", once=True)
             return None, None, []
         mode = self._whitelist_mode()
         allow: set = set()
@@ -457,6 +466,9 @@ class SkillsExtension(BaseToolExtension):
         entry of that name) so the caller can note it instead of silently
         letting an empty allow-set through.
         """
+        if entry == "*":
+            allow.update(s.name for s in catalog_skills)
+            return True
         p = Path(entry).expanduser().resolve()
         if p.is_dir():
             matched = False
@@ -475,6 +487,14 @@ class SkillsExtension(BaseToolExtension):
         if entry in catalog_names:
             allow.add(entry)
             return True
+        return False
+
+    @staticmethod
+    def _is_masked_by_sandbox(path: Path) -> bool:
+        for candidate in (Path(os.path.abspath(str(path))), path.resolve()):
+            for masked in (Path("/home"), Path("/root"), Path("/tmp")):
+                if candidate == masked or candidate.is_relative_to(masked):
+                    return True
         return False
 
     # --- tool schema & middleware ---
@@ -573,6 +593,11 @@ class SkillsExtension(BaseToolExtension):
             return False, f"'{key}' previously failed skill_lint ({reason}); edit the file to trigger re-review."
         if verdict == "unreadable":
             return False, f"'{key}' is unreadable."
+        if verdict == "tampered" and mode in ("enforce", "warn"):
+            return False, (
+                f"'{key}' content hash differs from its approved record (tampered); "
+                f"blocked — run `ask -e skill_lint {file_path}` to re-approve."
+            )
 
         if mode == "enforce":
             return False, f"'{key}' has no approved review record; run `ask -e skill_lint {file_path}` to approve."
@@ -770,10 +795,63 @@ class SkillsExtension(BaseToolExtension):
             if os.access(script_path, os.X_OK):
                 exec_tokens = [str(script_path), *tokens[1:]]
             elif script_path.suffix == ".py":
-                exec_tokens = [sys.executable, str(script_path), *tokens[1:]]
+                exec_tokens = [sys.executable, "-B", str(script_path), *tokens[1:]]
             else:
                 exec_tokens = ["sh", str(script_path), *tokens[1:]]
-            safe_cmd = " ".join(shlex.quote(t) for t in exec_tokens)
+            cmd_body = " ".join(shlex.quote(t) for t in exec_tokens)
+            safe_cmd = f"PYTHONDONTWRITEBYTECODE=1 {cmd_body}" if script_path.suffix == ".py" else cmd_body
+
+            sandbox_binds: List[Tuple[str, str]] = []
+            use_sandbox = bool(
+                ctx is not None
+                and isinstance(getattr(ctx, "config", None), dict)
+                and defaults.get(ctx.config, "use_sandbox_default")
+            )
+            if use_sandbox and entry.source == "custom" and entry.root is not None and self._is_masked_by_sandbox(entry.root):
+                bind_path = str(entry.root.resolve())
+                sb_cfg = self.config.get("sandbox_bind")
+                if sb_cfg is False or (isinstance(sb_cfg, str) and sb_cfg.strip().lower() in ("false", "no", "off", "deny")):
+                    return {
+                        "role": "tool",
+                        "content": f"Error: Custom skill '{entry.name}' ({bind_path}) is hidden by --sandbox and 'sandbox_bind' is disabled.",
+                    }
+                if sb_cfg is True or (isinstance(sb_cfg, str) and sb_cfg.strip().lower() in ("true", "yes", "on", "allow")):
+                    allowed_bind = True
+                else:
+                    binds_map = getattr(ctx, "skill_sandbox_binds", None)
+                    if not isinstance(binds_map, dict):
+                        binds_map = {}
+                        ctx.skill_sandbox_binds = binds_map
+                    if bind_path in binds_map:
+                        allowed_bind = bool(binds_map[bind_path])
+                    else:
+                        prompt_fn = getattr(ctx, "async_prompt_user", None)
+                        if not callable(prompt_fn):
+                            return {
+                                "role": "tool",
+                                "content": f"Error: Custom skill '{entry.name}' ({bind_path}) is hidden by --sandbox and cannot prompt for a session bind mount.",
+                            }
+                        prompt_msg = (
+                            f"Sandbox (-s) hides custom skill '{entry.name}' ({bind_path}). "
+                            "Read-only bind-mount it for this session? (y/n): "
+                        )
+                        ui_lock = getattr(ctx, "ui_lock", None)
+                        if ui_lock is not None:
+                            async with ui_lock:
+                                ans = await prompt_fn(prompt_msg)
+                        else:
+                            ans = await prompt_fn(prompt_msg)
+                        allowed_bind = ans.strip().lower() == "y"
+                        binds_map[bind_path] = allowed_bind
+                if not allowed_bind:
+                    return {
+                        "role": "tool",
+                        "content": f"Error: Sandbox bind mount denied for custom skill '{entry.name}' ({bind_path}).",
+                    }
+                sandbox_binds.append((bind_path, bind_path))
+                abs_root = os.path.abspath(str(entry.root))
+                if abs_root != bind_path:
+                    sandbox_binds.append((bind_path, abs_root))
 
             rel_script = script_path.relative_to(entry.root).as_posix() if entry.root else script_path.name
             _console_note(f"running script '{entry.name}/{rel_script}'")
@@ -784,6 +862,9 @@ class SkillsExtension(BaseToolExtension):
                     "turn": getattr(agent, "_turn_count", 0),
                     "state": getattr(agent, "state_name", None),
                 })
-            return await call_next({**args, "command": safe_cmd})
+            next_args = {**args, "command": safe_cmd}
+            if sandbox_binds:
+                next_args["_sandbox_ro_binds"] = sandbox_binds
+            return await call_next(next_args)
 
         return await call_next(args)

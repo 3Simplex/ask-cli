@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Skill build-time integrity gate (skills system, slice 6).
+"""Skill build-time integrity gate.
 
 Mirrors `generate_docs.py --check`: write NOTHING, exit non-zero if any
 shipped skill's on-disk content no longer matches its committed review
@@ -8,8 +8,7 @@ verdict is nondeterministic, so re-running it here would make the gate
 flaky). The verdict was established at authoring time via skill_lint and is
 trusted from the review record.
 
-Design: .scratch/skills-design.md §4 (review stores), §5 (review pipeline),
-§13 (build validation).
+Documentation: docs/skills.md (Reviewing & validating skills).
 
 Usage (repo root):
     PY=$(ls -d /nix/store/*-python3-3.13.12-env/bin/python3 | head -1)
@@ -32,8 +31,8 @@ def main(argv=None):
                         help="review store to verify against (default: <skills-dir>/reviews.json)")
     args = parser.parse_args(argv)
 
-    builtin_dir = Path(args.skills_dir) if args.skills_dir else ROOT / "assets" / "skills"
-    store_path = Path(args.store) if args.store else builtin_dir / "reviews.json"
+    builtin_dir = Path(args.skills_dir).expanduser() if args.skills_dir else ROOT / "assets" / "skills"
+    store_path = Path(args.store).expanduser() if args.store else builtin_dir / "reviews.json"
 
     from assets.core.skill_review import load_records, _symlink_escapes
     from assets.core.skills import content_hash, scan_skills

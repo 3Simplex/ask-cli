@@ -194,6 +194,17 @@ class CatalogInjectionTests(FixtureMixin):
         out_init = ext.prompt_instructions(agent, agent.states["init"], ["create_state", "set_state"], interactive=True)
         self.assertIn("`alpha`", out_init)
 
+    def test_description_edit_invalidates_catalog_fingerprint(self):
+        p = self.builtin / "alpha.md"
+        p.write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        ext = _skills_ext(agent)
+        out1 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("Use when the task needs thing alpha.", out1)
+        p.write_text(_skill_file("alpha").replace("needs thing alpha", "needs UPDATED thing alpha"))
+        out2 = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("needs UPDATED thing alpha", out2)
+
 
 class ToolSchemaTests(FixtureMixin):
     def test_augments_only_read_and_run_schemas(self):
@@ -284,6 +295,24 @@ class RegistrationTests(unittest.TestCase):
         profile_path = Path(__file__).resolve().parent.parent / "assets" / "agents" / "ask.json"
         data = json.loads(profile_path.read_text())
         self.assertIn("skills", data.get("extensions", {}))
+
+    def test_all_builtin_agents_configure_skills_defaults(self):
+        agents_dir = Path(__file__).resolve().parent.parent / "assets" / "agents"
+        for name in ("ask", "dev", "linux"):
+            data = json.loads((agents_dir / f"{name}.json").read_text())
+            skills_cfg = data.get("extensions", {}).get("skills")
+            self.assertEqual(
+                skills_cfg,
+                {"trust": "lint", "grant": ["read"], "whitelist": "*"},
+                f"{name}.json skills config mismatch",
+            )
+
+    def test_tilde_paths_in_extension_config_expand(self):
+        agent = self.make_agent(extra_ext={"builtin_dir": "~/b_skills", "custom_dir": "~/c_skills"}) if hasattr(self, "make_agent") else None
+        if agent is not None:
+            ext = _skills_ext(agent)
+            self.assertNotIn("~", str(ext._builtin_dir()))
+            self.assertNotIn("~", str(ext._custom_dir(agent)))
 
 
 
@@ -443,6 +472,20 @@ class WhitelistTests(FixtureMixin):
         out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
         self.assertIn("`alpha`", out)
         self.assertIn("`beta`", out)
+
+    def test_wildcard_whitelist_allows_all_skills_and_expands_tilde_dirs(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        (self.builtin / "beta.md").write_text(_skill_file("beta"))
+        for wl in ("*", ["*"]):
+            agent = self.make_agent(extra_ext={"whitelist": wl})
+            ext = _skills_ext(agent)
+            out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+            self.assertIn("`alpha`", out)
+            self.assertIn("`beta`", out)
+            self.assertNotIn("Whitelist notes:", out)
+        ext_tilde = _skills_ext(self.make_agent(extra_ext={"builtin_dir": "~/b", "custom_dir": "~/c"}))
+        self.assertNotIn("~", str(ext_tilde._builtin_dir()))
+        self.assertNotIn("~", str(ext_tilde._custom_dir()))
 
 
 if __name__ == "__main__":

@@ -202,6 +202,98 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         self.assertIn("SCRIPT:ok", run_msg["content"])
         self.assertIn("SKILL_SCRIPT_RUN", agent.ctx.journal.names())
 
+    def test_python_skill_script_uses_no_bytecode_flags(self):
+        d = self.write_folder_skill("pygamma")
+        (d / "scripts" / "helper.py").write_text("import sys\nprint('PY:' + sys.argv[1])\n")
+        self.approve(d / "SKILL.md")
+        self.approve(d / "scripts" / "helper.py")
+        agent = self.make_agent(state_name="s2")
+
+        seen_cmds = []
+        import assets.extensions as _ext_pkg
+        orig_wrap = None
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        async def _pass_eval(ctx, name, data, *a, **kw):
+            seen_cmds.append(data.get("command", ""))
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        run_mod.dispatch_evaluator = _pass_eval
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+
+        run_msg = self.run_tool(agent, "run", {"command": "skill://pygamma/scripts/helper.py ok"})
+        self.assertIn("PY:ok", run_msg["content"])
+        self.assertEqual(len(seen_cmds), 1)
+        self.assertTrue(seen_cmds[0].startswith("PYTHONDONTWRITEBYTECODE=1 "))
+        self.assertIn(" -B ", seen_cmds[0])
+        self.assertFalse((d / "scripts" / "__pycache__").exists())
+
+    def test_sandbox_custom_skill_prompts_once_and_binds_or_honors_option(self):
+        d = self.custom / "mysandboxskill"
+        (d / "scripts").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file("mysandboxskill"))
+        (d / "scripts" / "helper.sh").write_text("#!/bin/sh\necho ok\n")
+        self.approve(d / "SKILL.md")
+        self.approve(d / "scripts" / "helper.sh")
+
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        orig_subproc = asyncio.create_subprocess_shell
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        launched = []
+        class _FakeProc:
+            async def communicate(self):
+                return b"SANDBOX_OK\n", b""
+        async def _fake_shell(cmd, **kw):
+            launched.append(cmd)
+            return _FakeProc()
+        run_mod.dispatch_evaluator = _pass_eval
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+        # 1. Prompt once per session when sandbox_bind is not pre-configured
+        agent = self.make_agent(state_name="s2")
+        agent.ctx.config["use_sandbox_default"] = True
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+        prompts = []
+        async def _prompt_yes(msg):
+            prompts.append(msg)
+            return "y"
+        agent.ctx.async_prompt_user = _prompt_yes
+
+        res1 = self.run_tool(agent, "run", {"command": "skill://mysandboxskill/scripts/helper.sh"})
+        res2 = self.run_tool(agent, "run", {"command": "skill://mysandboxskill/scripts/helper.sh"})
+        self.assertIn("SANDBOX_OK", res1["content"])
+        self.assertIn("SANDBOX_OK", res2["content"])
+        self.assertEqual(len(prompts), 1)
+        self.assertIn(f"--ro-bind {d.resolve()} {d.resolve()}", launched[0])
+
+        # 2. Denying prompt aborts cleanly without invoking shell
+        agent_deny = self.make_agent(state_name="s2")
+        agent_deny.ctx.config["use_sandbox_default"] = True
+        agent_deny.ctx.config["auto_approve_default"] = True
+        agent_deny.ctx.ui_lock = asyncio.Lock()
+        async def _prompt_no(msg):
+            return "n"
+        agent_deny.ctx.async_prompt_user = _prompt_no
+        res_deny = self.run_tool(agent_deny, "run", {"command": "skill://mysandboxskill/scripts/helper.sh"})
+        self.assertIn("Sandbox bind mount denied", res_deny["content"])
+        self.assertEqual(len(launched), 2)
+
+        # 3. Pre-configured sandbox_bind=True skips prompting
+        agent_pre = self.make_agent(state_name="s2", skills_config={"sandbox_bind": True})
+        agent_pre.ctx.config["use_sandbox_default"] = True
+        agent_pre.ctx.config["auto_approve_default"] = True
+        agent_pre.ctx.ui_lock = asyncio.Lock()
+        res_pre = self.run_tool(agent_pre, "run", {"command": "skill://mysandboxskill/scripts/helper.sh"})
+        self.assertIn("SANDBOX_OK", res_pre["content"])
+        self.assertEqual(len(launched), 3)
+        self.assertIn(f"--ro-bind {d.resolve()} {d.resolve()}", launched[2])
+
     def test_custom_skills_dir_from_context_is_honored(self):
         alt_custom = self.root / "alt_custom"
         alt_custom.mkdir()

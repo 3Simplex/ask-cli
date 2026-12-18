@@ -1,10 +1,9 @@
-"""Slice 4 tests: the skill review pipeline — skill_lint evaluator, skill_hash
-post-hook, review-record stores, and the trust-domain separation rule.
+"""Tests for the skill review pipeline — skill_lint evaluator, skill_hash
+post-hook, review-record stores, and trust-domain separation.
 
-Contract source: .scratch/skills-design.md — §4 (review records & trust
-domains, the separation rule), §4.1 (record shape), §5 (review & hashing
-pipeline). Fully offline: the only network edge (requests.post) is stubbed
-with canned verdicts, following tests/test_security_watcher_guardrail.py.
+Contract source: docs/skills.md. Fully offline: the only network edge
+(requests.post) is stubbed with canned verdicts, following
+tests/test_security_watcher_guardrail.py.
 All skill fixtures live in temp dirs; the real assets/skills and ~ are
 never touched.
 """
@@ -346,7 +345,7 @@ class RecordShapeTests(ReviewFixture):
 
 
 class SeparationRuleTests(ReviewFixture):
-    """Design §4: the stores are never mixed; overrides never inherit approval."""
+    """Trust domains (docs/skills.md): stores are never mixed; overrides never inherit approval."""
 
     def test_pass_writes_record_to_developer_store_only(self):
         path = self.write(self.builtin, "alpha")

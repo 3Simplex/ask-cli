@@ -1,4 +1,4 @@
-"""Skill discovery and structural validation (skills system, slice 1).
+"""Skill discovery and structural validation.
 
 A skill is a situational capability package: frontmatter metadata plus a
 markdown body, in one of two forms inside a skills directory:
@@ -10,11 +10,7 @@ This module scans the built-in skills dir (assets/skills/) and the user's
 custom dir (custom_skills_dir), validates frontmatter structure, resolves
 name-level overrides (custom wins; newer built-in versions warn), and builds
 a catalog of entries for later slices to inject into the system prompt.
-
-Design: .scratch/skills-design.md (format §2, storage §3, scanner §14).
-Slice 1 covers discovery/validation/catalog only — catalog injection, the
-<skillset> extension, body placement, review stores, and the trust gate are
-later slices.
+See docs/skills.md for the skill format, storage, and trust model.
 
 PyYAML is not a dependency of this package, so frontmatter parsing is a
 deliberately minimal parser scoped to the agreed format: `key: value`
@@ -201,7 +197,7 @@ def _default_builtin_dir() -> Path:
     (<prefix>/share/ask/assets/skills).
     """
     if env := os.environ.get("ASK_ASSETS_DIR"):
-        return Path(env) / "skills"
+        return Path(os.path.expanduser(env)) / "skills"
     here = Path(__file__).resolve().parent          # .../assets/core
     checkout = here.parent / "skills"               # .../assets/skills
     if checkout.is_dir():
@@ -297,8 +293,8 @@ def scan_skills(builtin_dir: Optional[Path] = None, custom_dir: Optional[Path] =
     both are valid and the built-in version is newer (semver compare — mtime
     is unreliable under nix store builds), a staleness note is emitted.
     """
-    builtin_dir = Path(builtin_dir) if builtin_dir is not None else _default_builtin_dir()
-    custom_dir = Path(custom_dir) if custom_dir is not None else default_custom_dir()
+    builtin_dir = Path(os.path.expanduser(str(builtin_dir))) if builtin_dir is not None else _default_builtin_dir()
+    custom_dir = Path(os.path.expanduser(str(custom_dir))) if custom_dir is not None else default_custom_dir()
 
     builtin, notes = _scan_dir(builtin_dir, "builtin")
     custom, custom_notes = _scan_dir(custom_dir, "custom")
