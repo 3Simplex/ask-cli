@@ -27,29 +27,29 @@ API keys are encrypted using Fernet with a machine-specific key derived from the
 ## Quick Start
 
 # Agent State Kit, defaults to the "ask" demo agent.
-ask "How do I use this?"
+    ask "How do I use this?"
 
 # Unlock tools with -i interactive mode, user-in-the-middle built into 'run' tool.
-ask -i "Help me build a new agent"
+    ask -i "Help me build a new agent"
 
 # Assign an --agent {by-name}, or -a {name} for short.
-ask -i --agent linux "Check my logs for errors."
+    ask -i --agent linux "Check my logs for errors."
 
 # Switch API provider / router on the fly
-ask -ap freetoken "Explain this repo"
+    ask -ap freetoken "Explain this repo"
 
 # Inspect and manage API providers & routers
-ask -ap                                # List all configured providers and statuses
-ask -ap llama-cpp -start        # Start router daemon
-ask -ap llama-cpp -load         # List available models to load
-ask -ap llama-cpp -load qwen    # Load specific model into router
-ask -ap freetoken -stop                # Stop running daemon
+    ask -ap                         (List all configured providers and statuses)
+    ask -ap llama-cpp -start        (Start router daemon)
+    ask -ap llama-cpp -load         (List available models to load)
+    ask -ap llama-cpp -load qwen    (Load specific model into router)
+    ask -ap freetoken -stop         (Stop running daemon)
 
 # Approve tools using --auto with security evaluator permission gate.
-ask --auto -i -a dev -c repo-status-report "Show me the git status and report changes."
+    ask --auto -i -a dev -c repo-status-report "Show me the git status and report changes."
 
 # Attach multimodal media (images, video, audio — repeatable)
-ask -m screenshot.png "What error is shown here?"
+    ask -m screenshot.png "What error is shown here?"
 
 ## Architecture
 
