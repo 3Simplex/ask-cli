@@ -17,7 +17,8 @@ Three things a skill is **not**:
   system prompt as plain text. The defining property of a skill is that it is
   **situational** — "expected every session" disqualifies it.
 - **Not a tool.** Tools are callable functions with schemas; skills are instructions
-  that steer behavior. Skills never add wire tools.
+  that steer behavior. Skills never add new skill-specific tool types — they reuse (and
+  can optionally scope) existing `read` and `run` tools.
 
 ## Skill format
 
@@ -50,6 +51,8 @@ that the entire file was within the reviewed portion before issuing a verdict: a
 missing the marker, or too large for the review to reach it, **fails** review instead of
 being silently truncated and passed. (Approvals recorded before this policy are
 grandfathered; the marker is enforced at the next review of any skill.)
+Companion files (`references/*`, `scripts/*`) do not require the EOF marker, and instead
+must be valid UTF-8 and within the 8,000-character per-file review limit.
 
 ## Storage & directories
 
@@ -73,16 +76,18 @@ The **skills extension** (`@ask_extension(name="skills")`, subclassing
    - `read(target="skill://<name>/references/<file>")` reads a companion reference file inside a folder skill (`SKILL_REFERENCE_READ`).
    - `run(command="skill://<name>/scripts/<script> [args...]")` executes a bundled script (`SKILL_SCRIPT_RUN`, still subject to `security_watcher` / confirmation / `bwrap`, with shell chaining disabled).
    - Loaded skill reads default to `declaration_ttl` turns (default `3`, configurable) before expiring to `[Output expired]`.
+   - Re-reading an already-active unchanged `skill://` target resets its TTL in place without duplicating the body in history (editing the file expires the stale copy and loads the updated content).
+   - Catalog entries display `[trusted]`, `[unreviewed]`, or `[tampered]` badges, and active loaded reads show remaining turns in the CLI spinner (`| Skills [<target>: Nt]`).
 2. **Plain `read(<path>)` / `run(<cmd>)` stay data/command operations** — reading a file
    on disk with a filesystem path is always allowed for authoring or debugging and never
    confers skill trust or activation.
-- 3. **Catalog visibility & `skills_only` / `grant` mutation:** When `skills` is enabled, the
-  catalog stays visible even in states without `read`/`run` (such as `none` or `initialization`)
-  so the agent knows which skills exist. Configure `"skills_only": true | ["read", "run"]`
-  (or `"tools": {"read": "skills_only"}`) to restrict `read`/`run` schemas and calls to
-  `skill://` URIs only, and `"grant": ["read"]` (or `"tools": {"read": "grant_skills_only"}`)
-  to expose a mutated `skills_only` tool even in states that do not list general `read`/`run`
-  in `allowed_tools`.
+3. **Catalog visibility & `skills_only` / `grant` mutation:** When `skills` is enabled, the
+   catalog stays visible even in states without `read`/`run` (such as `none` or `initialization`)
+   so the agent knows which skills exist. Configure `"skills_only": true | ["read", "run"]`
+   (or `"tools": {"read": "skills_only"}`) to restrict `read`/`run` schemas and calls to
+   `skill://` URIs only, and `"grant": ["read"]` (or `"tools": {"read": "grant_skills_only"}`)
+   to expose a mutated `skills_only` tool even in states that do not list general `read`/`run`
+   in `allowed_tools`.
 
 A **whitelist** (`"whitelist": ["name", "path/to/dir", …]` in the extension config, on the
 agent or a state) is an allow-list filter: only the named skills (and every catalog
@@ -132,7 +137,7 @@ accessed via `read` or `run`:
     that file (`PASS` re-approves; `FAIL` caches `FAIL` and blocks the tool call).
 - **Unapproved** (no record):
   - `enforce` (default) → blocked from the catalog (and companion files blocked on `skill://`).
-  - `warn` → noted (`not yet reviewed; allowed (advisory)`) and kept.
+  - `warn` → noted (`not yet reviewed; allowed (advisory)`) and kept; accessing via `skill://` with a model wired runs `skill_lint` (advisory on that run, fail-fast on later runs if `FAIL` is recorded).
   - `lint` → noted and kept; accessing the entry or a companion file via `skill://` triggers
     `skill_lint` once for that file (`PASS` approves and returns/runs it; `FAIL` blocks it).
 - The gate degrades to `lint` while *no* review store exists yet (a fresh checkout),
@@ -155,10 +160,12 @@ Two protections keep the hash meaningful:
 
 ## Reviewing & validating skills
 
-Review a skill (audits the verdict; writes a trust record for the verdict):
+Review a single-file skill, folder skill (reviews `SKILL.md` plus each companion file),
+or individual companion file (audits each verdict; writes per-file trust records):
 
 ```bash
-"$PY" ask.py -e skill_lint /path/to/skill.md
+"$PY" ask.py -e skill_lint /path/to/skill.md      # single-file skill (or SKILL.md / reference / script)
+"$PY" ask.py -e skill_lint /path/to/skill-dir     # folder skill (reviews SKILL.md + companions)
 ```
 
 Every review outcome — pass or fail — is appended to an audit trail at
@@ -168,8 +175,8 @@ decided; the trust store is the source of truth for *verdicts* (PASS records app
 FAIL records fail-fast). Skill reviews log here, separate from the `security_watcher`
 audit log.
 
-Validate shipped skills at build time — integrity only, never re-running the LLM review
-(mirrors `generate_docs.py --check`):
+Validate shipped skills at build time — verifies per-file `PASS` records, valid frontmatter,
+and folder containment without re-running the LLM review (mirrors `generate_docs.py --check`):
 
 ```bash
 PYTHONPATH="$PWD" "$PY" check_skills.py --check   # exit 1 if any shipped skill is modified/unreviewed

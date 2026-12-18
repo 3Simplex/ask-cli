@@ -56,6 +56,7 @@ ask -m screenshot.png "What error is shown here?"
 ```
 ask-cli/
 ├── ask.py                        # CLI entry point
+├── check_skills.py               # Build-time skill integrity gate (--check)
 ├── oobe.py                       # First-run setup wizard (OOBE)
 ├── docs/                         # Documentation (start at docs/index.md)
 ├── tests/                        # Offline unittest suite
@@ -68,11 +69,12 @@ ask-cli/
 │   │   ├── linux.json            # Linux CLI assistant
 │   │   └── dev.json              # Software development agent
 │   ├── apis/                     # API drivers (OpenAI-compatible, Gemini, llama-cpp, freetoken)
-│   ├── evaluators/               # Pluggable evaluators (security_watcher, state_guard, gold_star_eval)
-│   ├── extensions/               # Turn/tool extensions (scratch, scope_to_states, ttl)
-│   ├── hooks/                    # Post-evaluation hooks (webhook_notify)
+│   ├── evaluators/               # Pluggable evaluators (security_watcher, state_guard, gold_star_eval, skill_lint)
+│   ├── extensions/               # Turn/tool extensions (scratch, scope_to_states, skills, ttl)
+│   ├── hooks/                    # Post-evaluation hooks (webhook_notify, skill_hash)
 │   ├── models/                   # Declarative model profiles (tokens, multimodal, sampling)
 │   ├── routines/                 # Built-in markdown routines
+│   ├── skills/                   # Built-in skills & developer review store
 │   ├── states/                   # State definitions per agent
 │   │   ├── ask/
 │   │   │   └── states.json
