@@ -138,6 +138,29 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         payload = asyncio.run(agent.get_api_payload(history, {}, interactive=True))
         self.assertEqual(payload["messages"][2]["content"], "[Output expired]")
 
+    def test_reread_active_skill_resets_ttl_without_duplicate_copy(self):
+        p = self.write_skill("alpha", body="ALPHA-UNIQUE-BODY")
+        self.approve(p)
+        agent = self.make_agent()
+        history = [{"id": "sys", "role": "system", "content": "Base"}]
+        first = asyncio.run(ask._run_tool(
+            {"id": "c1", "function": {"name": "read", "arguments": json.dumps({"target": "skill://alpha"})}},
+            agent.ctx, agent, history,
+        ))
+        history.extend([
+            {"id": "ast_1", "role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read"}}]},
+            first,
+        ])
+        tick_turn_blocks(history, agent.state_name)
+        self.assertEqual(first["blocks"][0]["remaining_turns"], 2)
+        second = asyncio.run(ask._run_tool(
+            {"id": "c2", "function": {"name": "read", "arguments": json.dumps({"target": "skill://alpha"})}},
+            agent.ctx, agent, history,
+        ))
+        self.assertEqual(first["blocks"][0]["remaining_turns"], 3)
+        self.assertIn("already in context", second["content"])
+        self.assertNotIn("ALPHA-UNIQUE-BODY", second["content"])
+
     def test_plain_filesystem_read_unaffected_for_unapproved_skill(self):
         self.approve(self.write_skill("alpha"))
         bad = self.write_skill("broken", body="UNREVIEWED-SECRET")

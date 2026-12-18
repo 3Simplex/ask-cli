@@ -32,7 +32,7 @@ from assets.core.skill_review import (
     resolve_store,
     trust_record,
 )
-from assets.core.skills import SKILL_EOF_MARKER, ScanResult, console_note, scan_skills
+from assets.core.skills import SKILL_EOF_MARKER, ScanResult, console_note, content_hash, scan_skills
 from assets.extensions.base import BaseToolExtension
 
 _SKILL_SCHEME = "skill://"
@@ -111,7 +111,7 @@ def _active_skills_spinner_suffix(internal_msgs) -> str:
             continue
         for b in m.get("blocks") or []:
             if isinstance(b, dict) and b.get("extension") == "skills" and not b.get("expired"):
-                sname = b.get("skill_name")
+                sname = b.get("skill_target") or b.get("skill_name")
                 rem = b.get("remaining_turns")
                 if sname:
                     items.append(f"{sname}: {rem}t" if rem is not None else sname)
@@ -617,6 +617,24 @@ class SkillsExtension(BaseToolExtension):
                 pass
         return False, f"'{key}' failed triggered skill_lint ({res.reasoning})."
 
+    @staticmethod
+    def _find_live_skill_blocks(internal_msgs, target_key: str, current_state: str) -> List[Dict[str, Any]]:
+        matches = []
+        for m in internal_msgs or []:
+            if m.get("gc") or m.get("tombstone") or m.get("role") != "tool":
+                continue
+            for b in m.get("blocks") or []:
+                if not isinstance(b, dict) or b.get("expired"):
+                    continue
+                if b.get("extension") != "skills":
+                    continue
+                allowed_states = b.get("states")
+                if allowed_states is not None and current_state not in allowed_states:
+                    continue
+                if (b.get("skill_target") or b.get("skill_name")) == target_key:
+                    matches.append(b)
+        return matches
+
     async def wrap_tool_call(self, tool_name, args, ctx, agent, internal_msgs, call_next):
         state_cfg = agent.dynamic_states.get(agent.state_name) or agent.states.get(agent.state_name, {})
         mode = self._effective_tool_mode(tool_name, agent, state_cfg)
@@ -645,12 +663,35 @@ class SkillsExtension(BaseToolExtension):
             if not ok:
                 return {"role": "tool", "content": f"Error: {reason}"}
 
+            rel_target = file_path.relative_to(entry.root).as_posix() if entry.root else file_path.name
+            target_key = entry.name if file_path == entry.path else f"{entry.name}/{rel_target}"
+            eff_ttl = agent.ttl_override("read", extension_ttl=self.declaration_ttl) if hasattr(agent, "ttl_override") else self.declaration_ttl
+            ttl_note = f"ttl={eff_ttl} turn(s)" if eff_ttl is not None else "retained"
+            try:
+                cur_hash = content_hash(file_path)
+            except Exception:
+                cur_hash = None
+
+            live_blocks = self._find_live_skill_blocks(internal_msgs, target_key, getattr(agent, "state_name", "none"))
+            matching = [b for b in live_blocks if cur_hash is not None and b.get("file_hash") == cur_hash]
+            if matching:
+                keep = matching[-1]
+                keep["ttl"] = eff_ttl
+                keep["remaining_turns"] = eff_ttl
+                keep["expired"] = (eff_ttl == 0)
+                for stale in live_blocks:
+                    if stale is not keep:
+                        stale["expired"] = True
+                _console_note(f"refreshed '{target_key}' ({ttl_note})")
+                label = f"ACTIVE SKILL: {entry.name}" if file_path == entry.path else f"ACTIVE REFERENCE: {target_key}"
+                return {"role": "tool", "content": f"=== {label} (already in context — TTL reset to {ttl_note}) ===", "_extension_ttl": 1}
+
+            for stale in live_blocks:
+                stale["expired"] = True
+
             ret_msg = await call_next({**args, "target": str(file_path)})
             content = ret_msg.get("content")
             if isinstance(content, str) and not content.startswith(("Error:", "User aborted")):
-                ext_ttl = ret_msg.get("_extension_ttl", self.declaration_ttl)
-                eff_ttl = agent.ttl_override("read", extension_ttl=ext_ttl) if hasattr(agent, "ttl_override") else ext_ttl
-                ttl_note = f"ttl={eff_ttl} turn(s)" if eff_ttl is not None else "retained"
                 if file_path == entry.path:
                     formatted = _format_entry_body(entry.name, content, ttl=eff_ttl)
                     ret_msg["content"] = formatted
@@ -667,8 +708,7 @@ class SkillsExtension(BaseToolExtension):
                             "state": getattr(agent, "state_name", None),
                         })
                 else:
-                    rel_ref = file_path.relative_to(entry.root).as_posix() if entry.root else file_path.name
-                    _console_note(f"loaded reference '{entry.name}/{rel_ref}' ({ttl_note})")
+                    _console_note(f"loaded reference '{target_key}' ({ttl_note})")
                     if journal:
                         journal.record("SKILL_REFERENCE_READ", {
                             "name": entry.name,
@@ -679,21 +719,24 @@ class SkillsExtension(BaseToolExtension):
                         })
                 if self.declaration_ttl is not None:
                     ret_msg.setdefault("_extension_ttl", self.declaration_ttl)
-                if file_path == entry.path:
-                    if "blocks" in ret_msg and isinstance(ret_msg["blocks"], list):
-                        for b in ret_msg["blocks"]:
-                            if isinstance(b, dict):
-                                b["extension"] = "skills"
-                                b["skill_name"] = entry.name
-                    else:
-                        blk = asdict(ContentBlock(
-                            type="tool_result",
-                            content=ret_msg.get("content", ""),
-                            origin_state=getattr(agent, "state_name", None),
-                            extension="skills",
-                        ))
-                        blk["skill_name"] = entry.name
-                        ret_msg["blocks"] = [blk]
+                if "blocks" in ret_msg and isinstance(ret_msg["blocks"], list):
+                    for b in ret_msg["blocks"]:
+                        if isinstance(b, dict):
+                            b["extension"] = "skills"
+                            b["skill_name"] = entry.name
+                            b["skill_target"] = target_key
+                            b["file_hash"] = cur_hash
+                else:
+                    blk = asdict(ContentBlock(
+                        type="tool_result",
+                        content=ret_msg.get("content", ""),
+                        origin_state=getattr(agent, "state_name", None),
+                        extension="skills",
+                    ))
+                    blk["skill_name"] = entry.name
+                    blk["skill_target"] = target_key
+                    blk["file_hash"] = cur_hash
+                    ret_msg["blocks"] = [blk]
             return ret_msg
 
         if tool_name == "run":
