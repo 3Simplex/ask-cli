@@ -13,7 +13,7 @@ Tables inside `<!-- BEGIN GENERATED ... -->` markers are derived from source by
 | States, transitions, transition-gating evaluators | `docs/states.md` |
 | Add/modify a tool (`@ask_tool`, auto-discovery) | `docs/tools.md` |
 | Turn/tool extensions (`@ask_extension`, declarative scoping & scratch) | `docs/extensions.md` |
-| Skills, `<skillset>` activation, skill trust/review pipeline | `docs/skills.md` |
+| Skills, `skill://` access, skill trust/review pipeline | `docs/skills.md` |
 | Context providers, refresh modes, `{template}` syntax | `docs/context-providers.md` |
 | Evaluators and post-evaluation hooks | `docs/evaluators.md` |
 | API backends, `-ap` surface, presets, two-plane model | `docs/providers.md` |

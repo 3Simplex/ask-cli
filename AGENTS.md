@@ -18,6 +18,7 @@ agents, so keep it thin and capability-free.
 - Run the test suite: `PYTHONPATH="$PWD" "$PY" -m unittest discover -s tests -p 'test_*.py'`
   (the suite is plain `unittest` — no `pytest` is needed or installed)
 - Verify docs are not stale: `"$PY" generate_docs.py --check`
+- Verify shipped skills match review records: `PYTHONPATH="$PWD" "$PY" check_skills.py --check`
 
 > When exercising asset loading from a checkout, unset `ASK_ASSETS_DIR` first
 > (`env -u ASK_ASSETS_DIR …`): the packaged CLI sets it to the store copy, which silently
@@ -39,7 +40,7 @@ table: `docs/index.md`.
 | States / transitions | `docs/states.md` |
 | Tools (`@ask_tool`) | `docs/tools.md` |
 | Turn/tool extensions (`@ask_extension`) | `docs/extensions.md` |
-| Skills / `<skillset>` / trust | `docs/skills.md` |
+| Skills / `skill://` / trust | `docs/skills.md` |
 | Context providers | `docs/context-providers.md` |
 | Evaluators / hooks | `docs/evaluators.md` |
 | API backends / `-ap` / presets | `docs/providers.md` |

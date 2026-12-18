@@ -11,7 +11,7 @@ related: ["config.md"]
 
 - `packages.<system>.ask-cli` (and `.default`) — built from `./default.nix`
 - `apps.<system>.default` — runs `bin/ask` directly (`nix run .#`)
-- `checks.<system>.default` — runs the offline `unittest` suite and `generate_docs.py --check`
+- `checks.<system>.default` — runs the offline `unittest` suite, `generate_docs.py --check`, and `check_skills.py --check`
 
 `default.nix` sets `doCheck = true`, so `nix build .#ask-cli` and `nix flake check` both
 run the offline suite automatically. There is still no `devShells` output; for fast
@@ -20,11 +20,12 @@ local runs from a checkout, invoke the store interpreter directly:
 ```bash
 nix build .#ask-cli     # build the package
 nix run .#              # run the CLI from the flake
-nix flake check         # run unit tests + docs freshness check
+nix flake check         # run unit tests + docs freshness + skill integrity checks
 
 # tests (from a checkout; no bare python on $PATH, no pytest required)
 PY=$(ls -d /nix/store/*-python3-3.13.12-env/bin/python3 | head -1)
 PYTHONPATH="$PWD" "$PY" -m unittest discover -s tests -p 'test_*.py'
+PYTHONPATH="$PWD" "$PY" check_skills.py --check
 ```
 
 ## Install Phase (default.nix)

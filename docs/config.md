@@ -44,6 +44,7 @@ literals for these keys.
 | `custom_agents_dir` | `~/.local/share/ask/agents` | Custom per-agent overrides directory |
 | `custom_models_dir` | `~/.local/share/ask/models` | Custom model profiles directory |
 | `custom_routines_dir` | `~/.local/share/ask/routines` | Custom markdown routines directory |
+| `custom_skills_dir` | `~/.local/share/ask/skills` | Custom skills & user review store directory |
 | `threads_dir` | `~/.local/share/ask/threads` | Session threads & journals directory |
 | `providers` | `{}` | Provider map (see `docs/providers.md`) |
 
