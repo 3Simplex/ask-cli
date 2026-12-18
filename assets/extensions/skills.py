@@ -16,9 +16,11 @@ paths outside the skill folder.
 import os
 import shlex
 import sys
+from dataclasses import asdict
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from assets.core.blocks import ContentBlock
 from assets.core.registry import ask_extension
 from assets.core.skill_review import (
     DEFAULT_TRUST_MODE,
@@ -27,6 +29,7 @@ from assets.core.skill_review import (
     _symlink_escapes,
     apply_trust_gate,
     record_key,
+    resolve_store,
     trust_record,
 )
 from assets.core.skills import SKILL_EOF_MARKER, ScanResult, console_note, scan_skills
@@ -80,12 +83,13 @@ def _strip_frontmatter(text: str) -> str:
     return text
 
 
-def _format_entry_body(skill_name: str, raw_text: str) -> str:
+def _format_entry_body(skill_name: str, raw_text: str, ttl: Optional[int] = None) -> str:
     body = _strip_frontmatter(raw_text).strip()
     lines = body.splitlines()
     if lines and lines[-1].strip() == SKILL_EOF_MARKER:
         body = "\n".join(lines[:-1]).rstrip()
-    return f"=== ACTIVE SKILL: {skill_name} ===\n{body}" if body else f"=== ACTIVE SKILL: {skill_name} ==="
+    hdr = f"=== ACTIVE SKILL: {skill_name} (ttl: {ttl} turn(s)) ===" if ttl is not None else f"=== ACTIVE SKILL: {skill_name} ==="
+    return f"{hdr}\n{body}" if body else hdr
 
 
 def _console_note(message: str, *, once: bool = False) -> None:
@@ -99,6 +103,24 @@ def _console_note(message: str, *, once: bool = False) -> None:
     console_note("[yellow]skills:[/yellow]", message, once=once)
 
 
+def _active_skills_spinner_suffix(internal_msgs) -> str:
+    """Console spinner suffix listing live loaded skills and remaining turns."""
+    items = []
+    for m in internal_msgs or []:
+        if m.get("gc") or m.get("tombstone") or m.get("role") != "tool":
+            continue
+        for b in m.get("blocks") or []:
+            if isinstance(b, dict) and b.get("extension") == "skills" and not b.get("expired"):
+                sname = b.get("skill_name")
+                rem = b.get("remaining_turns")
+                if sname:
+                    items.append(f"{sname}: {rem}t" if rem is not None else sname)
+    if not items:
+        return ""
+    from rich.markup import escape
+    return escape(" | Skills [" + ", ".join(items) + "]")
+
+
 @ask_extension(
     name="skills",
     description="Injects the skill catalog into the system prompt and gates skill:// reads and script runs via per-file trust records.",
@@ -108,10 +130,71 @@ class SkillsExtension(BaseToolExtension):
     default_exclude = set()
     _TARGET_TOOLS = {"read", "run"}
 
-    def applies_to_tool(self, tool_name, agent, state_cfg=None) -> bool:
-        if tool_name not in self._TARGET_TOOLS:
+    @staticmethod
+    def _is_natively_allowed(tool_name: str, agent, state_cfg=None) -> bool:
+        states = getattr(agent, "states", None) or {}
+        dynamic_states = getattr(agent, "dynamic_states", None) or {}
+        state_name = getattr(agent, "state_name", "none")
+        if state_name not in states and state_name not in dynamic_states:
             return False
-        return super().applies_to_tool(tool_name, agent, state_cfg)
+        cfg = state_cfg if isinstance(state_cfg, dict) else (dynamic_states.get(state_name) or states.get(state_name) or {})
+        profile_tools = (getattr(agent, "profile", None) or {}).get("tools", [])
+        return tool_name in cfg.get("allowed_tools", []) and tool_name in profile_tools
+
+    def _configured_tool_policy(self, tool_name: str) -> Tuple[str, bool]:
+        """Return (mode: 'off'|'augment'|'skills_only', explicit_grant: bool)."""
+        if tool_name not in self._TARGET_TOOLS:
+            return "off", False
+        exclude = set(self.config.get("exclude") or [])
+        if tool_name in exclude:
+            return "off", False
+
+        tools_cfg = self.config.get("tools", "*")
+        explicit_grant = False
+        if isinstance(tools_cfg, dict):
+            raw = str(tools_cfg.get(tool_name, "off")).strip().lower()
+            if raw == "grant_skills_only":
+                mode = "skills_only"
+                explicit_grant = True
+            elif raw in ("augment", "skills_only"):
+                mode = raw
+            else:
+                mode = "off"
+        elif tools_cfg == "*" or (isinstance(tools_cfg, list) and tool_name in tools_cfg):
+            mode = "augment"
+        else:
+            mode = "off"
+
+        if mode == "off":
+            return "off", False
+
+        so_cfg = self.config.get("skills_only")
+        if so_cfg is True or (isinstance(so_cfg, list) and tool_name in so_cfg):
+            mode = "skills_only"
+
+        grant_cfg = self.config.get("grant", self.config.get("grant_skills_only"))
+        if grant_cfg is True or (isinstance(grant_cfg, list) and tool_name in grant_cfg):
+            explicit_grant = True
+        return mode, explicit_grant
+
+    def _effective_tool_mode(self, tool_name: str, agent, state_cfg=None) -> str:
+        mode, explicit_grant = self._configured_tool_policy(tool_name)
+        if mode == "off":
+            return "off"
+        if self._is_natively_allowed(tool_name, agent, state_cfg):
+            return mode
+        return "skills_only" if explicit_grant else "off"
+
+    def granted_tools(self, agent, state_cfg) -> List[str]:
+        granted = []
+        for t in ("read", "run"):
+            mode, explicit_grant = self._configured_tool_policy(t)
+            if mode != "off" and explicit_grant and not self._is_natively_allowed(t, agent, state_cfg):
+                granted.append(t)
+        return granted
+
+    def applies_to_tool(self, tool_name, agent, state_cfg=None) -> bool:
+        return self._effective_tool_mode(tool_name, agent, state_cfg) != "off"
 
     @property
     def declaration_ttl(self) -> Optional[int]:
@@ -154,7 +237,7 @@ class SkillsExtension(BaseToolExtension):
         even though a fresh scan ran.
         """
         skills_fp = tuple(
-            (s.name, s.version, s.source, str(s.path), s.valid, tuple(s.errors))
+            (s.name, s.version, s.source, str(s.path), s.valid, tuple(s.errors), getattr(s, "trust_status", ""))
             for s in result.skills
         )
         return (skills_fp, tuple(result.notes))
@@ -238,7 +321,10 @@ class SkillsExtension(BaseToolExtension):
     # --- system prompt injection ---
 
     def prompt_instructions(self, agent, state_cfg, tools_whitelist, interactive=False):
-        if not interactive or not any(self.applies_to_tool(t, agent, state_cfg) for t in tools_whitelist):
+        if not interactive:
+            return ""
+        any_enabled = any(self._configured_tool_policy(t)[0] != "off" for t in ("read", "run"))
+        if not any_enabled:
             return ""
         result, error = self._catalog(agent)
         if result is None:
@@ -262,22 +348,43 @@ class SkillsExtension(BaseToolExtension):
         lines = ["- `skills` (situational capabilities — NOT callable tools):"]
         for skill in entries:
             description = " ".join(skill.description.split())  # one line per entry
-            lines.append(f"  - `{skill.name}` v{skill.version} ({skill.source}): {description}")
+            t_status = getattr(skill, "trust_status", "")
+            badge = f" [{t_status}]" if t_status else ""
+            lines.append(f"  - `{skill.name}` v{skill.version} ({skill.source}){badge}: {description}")
         if trust_notes:
             lines.append("  Trust notes: " + "; ".join(trust_notes))
         lines.append(f"  {_PROTOCOL_LINE}")
         usage_parts = []
-        if "read" in tools_whitelist and self.applies_to_tool("read", agent, state_cfg):
-            usage_parts.append(
+        read_mode = self._effective_tool_mode("read", agent, state_cfg) if "read" in tools_whitelist else "off"
+        run_mode = self._effective_tool_mode("run", agent, state_cfg) if "run" in tools_whitelist else "off"
+        if read_mode != "off":
+            desc = (
                 'load a skill with `read(target="skill://<name>")` and read folder references with '
                 '`read(target="skill://<name>/references/<file>")`'
             )
-        if "run" in tools_whitelist and self.applies_to_tool("run", agent, state_cfg):
-            usage_parts.append(
-                'execute bundled scripts with `run(command="skill://<name>/scripts/<script> [args...]")`'
-            )
+            if read_mode == "skills_only":
+                desc += " (`read` is skills-only in this state)"
+            usage_parts.append(desc)
+        if run_mode != "off":
+            desc = 'execute bundled scripts with `run(command="skill://<name>/scripts/<script> [args...]")`'
+            if run_mode == "skills_only":
+                desc += " (`run` is skills-only in this state)"
+            usage_parts.append(desc)
         if usage_parts:
-            lines.append("  Usage: " + "; ".join(usage_parts) + ". Plain filesystem `read`/`run` remain normal data/command operations.")
+            suffix = "" if (read_mode == "augment" or run_mode == "augment") else ""
+            if read_mode == "augment" or run_mode == "augment":
+                suffix = " Plain filesystem `read`/`run` remain normal data/command operations."
+            lines.append("  Usage: " + "; ".join(usage_parts) + "." + suffix)
+            if read_mode != "off" and self.declaration_ttl is not None:
+                lines.append(
+                    f"  Retention: loaded skill/reference reads stay visible for {self.declaration_ttl} turn(s) "
+                    "before becoming `[Output expired]`; retain key facts or re-read via `skill://` if needed later."
+                )
+        else:
+            lines.append(
+                '  Usage: skills are loaded via `read(target="skill://<name>")` (and `run(command="skill://<name>/scripts/<script>")` for scripts). '
+                "Transition to or create a state with `read` (and `run` for scripts) to use them."
+            )
         if whitelist_notes:
             lines.append("  Whitelist notes: " + "; ".join(whitelist_notes[:5]))
         if scan_notes:
@@ -373,19 +480,29 @@ class SkillsExtension(BaseToolExtension):
     # --- tool schema & middleware ---
 
     def transform_tool_schema(self, tool_name, schema, agent, state_cfg):
-        if not self.applies_to_tool(tool_name, agent, state_cfg):
+        mode = self._effective_tool_mode(tool_name, agent, state_cfg)
+        if mode == "off":
             return schema
-        props = schema.setdefault("function", {}).setdefault("parameters", {}).setdefault("properties", {})
+        fn = schema.setdefault("function", {})
+        props = fn.setdefault("parameters", {}).setdefault("properties", {})
         if tool_name == "read" and "target" in props:
-            props["target"]["description"] = (
-                props["target"].get("description", "").rstrip(".")
-                + "; or 'skill://<name>' / 'skill://<name>/references/<file>' to load an approved skill or reference."
-            )
+            if mode == "skills_only":
+                fn["description"] = "Load an approved skill or skill reference via 'skill://' URI. General filesystem and URL reads are disabled."
+                props["target"]["description"] = "A skill URI: 'skill://<name>' or 'skill://<name>/references/<file>'."
+            else:
+                props["target"]["description"] = (
+                    props["target"].get("description", "").rstrip(".")
+                    + "; or 'skill://<name>' / 'skill://<name>/references/<file>' to load an approved skill or reference."
+                )
         elif tool_name == "run" and "command" in props:
-            props["command"]["description"] = (
-                props["command"].get("description", "").rstrip(".")
-                + "; or 'skill://<name>/scripts/<script> [args...]' to run a bundled skill script (no shell chaining)."
-            )
+            if mode == "skills_only":
+                fn["description"] = "Execute an approved bundled skill script via 'skill://' URI. Arbitrary shell commands are disabled."
+                props["command"]["description"] = "A skill script command: 'skill://<name>/scripts/<script> [args...]' (no shell chaining)."
+            else:
+                props["command"]["description"] = (
+                    props["command"].get("description", "").rstrip(".")
+                    + "; or 'skill://<name>/scripts/<script> [args...]' to run a bundled skill script (no shell chaining)."
+                )
         return schema
 
     def _resolve_skill_target(self, uri: str, agent, require_folder_file: bool = False) -> Tuple[Optional[Any], Optional[Path], Optional[str]]:
@@ -435,6 +552,16 @@ class SkillsExtension(BaseToolExtension):
 
         builtin_dir = self._builtin_dir()
         custom_dir = self._custom_dir(agent)
+        if mode == "enforce":
+            consulted = [resolve_store(file_path, builtin_dir=builtin_dir, custom_dir=custom_dir)]
+            res, _ = self._catalog(agent)
+            if res is not None:
+                for s in res.skills:
+                    t = s.root if getattr(s, "is_folder", False) else s.path
+                    consulted.append(resolve_store(t, builtin_dir=builtin_dir, custom_dir=custom_dir))
+            if not any(store.is_file() for store in set(consulted)):
+                mode = "lint"
+
         key, _ = record_key(file_path, skill_root=entry.root)
         verdict, record = trust_record(
             file_path, key, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=entry.root
@@ -492,7 +619,8 @@ class SkillsExtension(BaseToolExtension):
 
     async def wrap_tool_call(self, tool_name, args, ctx, agent, internal_msgs, call_next):
         state_cfg = agent.dynamic_states.get(agent.state_name) or agent.states.get(agent.state_name, {})
-        if not self.applies_to_tool(tool_name, agent, state_cfg):
+        mode = self._effective_tool_mode(tool_name, agent, state_cfg)
+        if mode == "off":
             return await call_next(args)
 
         journal = getattr(ctx, "journal", None)
@@ -500,6 +628,8 @@ class SkillsExtension(BaseToolExtension):
         if tool_name == "read":
             raw_target = args.get("target", args.get("path", args.get("url", "")))
             if not (isinstance(raw_target, str) and raw_target.strip().startswith(_SKILL_SCHEME)):
+                if mode == "skills_only":
+                    return {"role": "tool", "content": "Error: 'read' is restricted to 'skill://' targets in this state."}
                 return await call_next(args)
 
             entry, file_path, err = self._resolve_skill_target(raw_target.strip(), agent, require_folder_file=False)
@@ -518,33 +648,59 @@ class SkillsExtension(BaseToolExtension):
             ret_msg = await call_next({**args, "target": str(file_path)})
             content = ret_msg.get("content")
             if isinstance(content, str) and not content.startswith(("Error:", "User aborted")):
+                ext_ttl = ret_msg.get("_extension_ttl", self.declaration_ttl)
+                eff_ttl = agent.ttl_override("read", extension_ttl=ext_ttl) if hasattr(agent, "ttl_override") else ext_ttl
+                ttl_note = f"ttl={eff_ttl} turn(s)" if eff_ttl is not None else "retained"
                 if file_path == entry.path:
-                    formatted = _format_entry_body(entry.name, content)
+                    formatted = _format_entry_body(entry.name, content, ttl=eff_ttl)
                     ret_msg["content"] = formatted
                     for b in ret_msg.get("blocks") or []:
                         if isinstance(b, dict) and b.get("type") == "tool_result":
                             b["content"] = formatted
+                    _console_note(f"loaded '{entry.name}' ({ttl_note})")
                     if journal:
                         journal.record("SKILL_ACTIVATED", {
                             "name": entry.name,
                             "file": str(file_path),
+                            "ttl": eff_ttl,
                             "turn": getattr(agent, "_turn_count", 0),
                             "state": getattr(agent, "state_name", None),
                         })
-                elif journal:
-                    journal.record("SKILL_REFERENCE_READ", {
-                        "name": entry.name,
-                        "file": str(file_path),
-                        "turn": getattr(agent, "_turn_count", 0),
-                        "state": getattr(agent, "state_name", None),
-                    })
+                else:
+                    rel_ref = file_path.relative_to(entry.root).as_posix() if entry.root else file_path.name
+                    _console_note(f"loaded reference '{entry.name}/{rel_ref}' ({ttl_note})")
+                    if journal:
+                        journal.record("SKILL_REFERENCE_READ", {
+                            "name": entry.name,
+                            "file": str(file_path),
+                            "ttl": eff_ttl,
+                            "turn": getattr(agent, "_turn_count", 0),
+                            "state": getattr(agent, "state_name", None),
+                        })
                 if self.declaration_ttl is not None:
                     ret_msg.setdefault("_extension_ttl", self.declaration_ttl)
+                if file_path == entry.path:
+                    if "blocks" in ret_msg and isinstance(ret_msg["blocks"], list):
+                        for b in ret_msg["blocks"]:
+                            if isinstance(b, dict):
+                                b["extension"] = "skills"
+                                b["skill_name"] = entry.name
+                    else:
+                        blk = asdict(ContentBlock(
+                            type="tool_result",
+                            content=ret_msg.get("content", ""),
+                            origin_state=getattr(agent, "state_name", None),
+                            extension="skills",
+                        ))
+                        blk["skill_name"] = entry.name
+                        ret_msg["blocks"] = [blk]
             return ret_msg
 
         if tool_name == "run":
             raw_cmd = args.get("command", "")
             if not (isinstance(raw_cmd, str) and raw_cmd.lstrip().startswith(_SKILL_SCHEME)):
+                if mode == "skills_only":
+                    return {"role": "tool", "content": "Error: 'run' is restricted to 'skill://' script commands in this state."}
                 return await call_next(args)
 
             stripped = raw_cmd.strip()
@@ -576,6 +732,8 @@ class SkillsExtension(BaseToolExtension):
                 exec_tokens = ["sh", str(script_path), *tokens[1:]]
             safe_cmd = " ".join(shlex.quote(t) for t in exec_tokens)
 
+            rel_script = script_path.relative_to(entry.root).as_posix() if entry.root else script_path.name
+            _console_note(f"running script '{entry.name}/{rel_script}'")
             if journal:
                 journal.record("SKILL_SCRIPT_RUN", {
                     "name": entry.name,

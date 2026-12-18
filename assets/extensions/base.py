@@ -53,6 +53,10 @@ class BaseExtension:
         """Optionally filter/transform assistant text before console rendering."""
         return text
 
+    def granted_tools(self, agent, state_cfg: Dict[str, Any]) -> List[str]:
+        """Optional list of tool names exposed/mutated by this extension in state_cfg."""
+        return []
+
     def sync_history(self, internal_msgs: list, agent) -> None:
         """Optional: reconcile harness-managed history with agent state.
 

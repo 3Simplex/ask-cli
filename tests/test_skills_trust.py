@@ -500,6 +500,25 @@ class CatalogGateIntegrationTests(TrustFixture):
         res = self._read_skill(agent, "skill://beta")
         self.assertIn("ACTIVE SKILL: beta", res["content"])
 
+    def test_bootstrap_enforce_without_stores_triggers_lint_on_read(self):
+        import assets.evaluators.skill_lint  # noqa: F401
+        import assets.hooks.skill_hash  # noqa: F401
+        (self.custom / "fresh.md").write_text(skill_file("fresh") + f"{SKILL_EOF_MARKER}\n")
+        agent = self._agent(trust="enforce")
+        agent.ctx.driver = object()
+        agent.ctx.data_dir = self.root
+        agent.ctx.config["api_base"] = "http://localhost:1/v1"
+        agent.ctx.config["api_key"] = ""
+        orig_post = requests.post
+        try:
+            body = json.dumps({"passed": True, "reasoning": "ok"})
+            requests.post = lambda url, **kw: type("_R", (), {"raise_for_status": lambda s: None, "json": lambda s: {"choices": [{"message": {"content": body}}]}})()
+            res = self._read_skill(agent, "skill://fresh")
+            self.assertIn("ACTIVE SKILL: fresh", res["content"])
+            self.assertTrue(self.user_store().is_file())
+        finally:
+            requests.post = orig_post
+
     def test_lint_mode_real_folder_skill_reviews_per_file_once_per_hash(self):
         import assets.evaluators.skill_lint  # noqa: F401
         import assets.hooks.skill_hash  # noqa: F401

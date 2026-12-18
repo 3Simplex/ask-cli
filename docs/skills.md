@@ -76,6 +76,13 @@ The **skills extension** (`@ask_extension(name="skills")`, subclassing
 2. **Plain `read(<path>)` / `run(<cmd>)` stay data/command operations** — reading a file
    on disk with a filesystem path is always allowed for authoring or debugging and never
    confers skill trust or activation.
+- 3. **Catalog visibility & `skills_only` / `grant` mutation:** When `skills` is enabled, the
+  catalog stays visible even in states without `read`/`run` (such as `none` or `initialization`)
+  so the agent knows which skills exist. Configure `"skills_only": true | ["read", "run"]`
+  (or `"tools": {"read": "skills_only"}`) to restrict `read`/`run` schemas and calls to
+  `skill://` URIs only, and `"grant": ["read"]` (or `"tools": {"read": "grant_skills_only"}`)
+  to expose a mutated `skills_only` tool even in states that do not list general `read`/`run`
+  in `allowed_tools`.
 
 A **whitelist** (`"whitelist": ["name", "path/to/dir", …]` in the extension config, on the
 agent or a state) is an allow-list filter: only the named skills (and every catalog

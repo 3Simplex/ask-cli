@@ -121,7 +121,7 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         self.approve(p)
         agent = self.make_agent()
         tool_msg = self.run_tool(agent, "read", {"target": "skill://alpha"})
-        self.assertIn("=== ACTIVE SKILL: alpha ===", tool_msg["content"])
+        self.assertIn("=== ACTIVE SKILL: alpha (ttl: 3 turn(s)) ===", tool_msg["content"])
         self.assertIn("ALPHA-LOADED-BODY", tool_msg["content"])
         self.assertNotIn("version: 1.0.0", tool_msg["content"])
         self.assertNotIn(SKILL_EOF_MARKER, tool_msg["content"])

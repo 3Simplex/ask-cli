@@ -323,9 +323,18 @@ class Agent:
         shadows static) intersected with the agent profile's tools."
         """
         if self.state_name not in self.states and self.state_name not in self.dynamic_states:
-            return tool_name == "set_state"
-        active = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name) or {}
-        return tool_name in active.get("allowed_tools", []) and tool_name in self.profile.get("tools", [])
+            if tool_name == "set_state":
+                return True
+            state_cfg = {"reasoning": "none"}
+        else:
+            active = self.dynamic_states.get(self.state_name) or self.states.get(self.state_name) or {}
+            if tool_name in active.get("allowed_tools", []) and tool_name in self.profile.get("tools", []):
+                return True
+            state_cfg = active
+        for ext in self.get_active_extensions(state_cfg):
+            if tool_name in ext.granted_tools(self, state_cfg):
+                return True
+        return False
 
     def dynamic_ttl_override_enabled(self) -> bool:
         """True iff the agent profile permits dynamic states to define ttl_override."""
@@ -625,6 +634,13 @@ class Agent:
             tools_whitelist = [t for t in state_tools if t in agent_whitelist]
             state_prompt = templated_state.get("system_prompt", "")
 
+        active_extensions = self.get_active_extensions(templated_state)
+        if interactive:
+            for ext in active_extensions:
+                for granted in ext.granted_tools(self, templated_state):
+                    if granted in TOOL_REGISTRY and granted not in tools_whitelist:
+                        tools_whitelist.append(granted)
+
         # Turn the state's cognitive intent ("reasoning": none|low|medium|high) into a
         # driver-agnostic GenerationSpec. The matched model profile is the sole authority
         # for sampling (temperature, top_p, presence_penalty) and template kwargs; no
@@ -710,7 +726,6 @@ class Agent:
 
         messages = projected
 
-        active_extensions = self.get_active_extensions(templated_state)
         ext_notes = [
             note.strip()
             for ext in active_extensions
@@ -748,7 +763,11 @@ class Agent:
 
                 # 2. Build a Tool Glossary so it knows what all tools do
                 tool_glossary = []
-                for t_name in self.profile.get("tools", []):
+                glossary_tools = list(self.profile.get("tools", []))
+                for t_name in tools_whitelist:
+                    if t_name not in glossary_tools:
+                        glossary_tools.append(t_name)
+                for t_name in glossary_tools:
                     if t_name in TOOL_REGISTRY:
                         fn_schema = TOOL_REGISTRY[t_name]["schema"]["function"]
                         t_desc = fn_schema.get("description", "")

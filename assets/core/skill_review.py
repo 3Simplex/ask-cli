@@ -382,6 +382,7 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
             continue
         verdict, record = trust_record(entry, key, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=skill.root)
         if verdict == "trusted":
+            skill.trust_status = "trusted"
             kept.append(skill)
         elif verdict == "failed":
             reason = str((record or {}).get("reasoning", "") or "no reason recorded")
@@ -389,6 +390,7 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
         elif verdict == "tampered":
             if mode == "lint":
                 notes.append(f"[trust] '{skill.name}' content hash differs from its approved record (tampered); allowed pending triggered `skill_lint` (a PASS verdict re-approves it, a FAIL drops it on declare)")
+                skill.trust_status = "tampered"
                 kept.append(skill)
             else:
                 notes.append(f"[trust] '{skill.name}' content hash differs from its approved record (tampered); blocked")
@@ -398,10 +400,12 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
             if mode == "enforce":
                 notes.append(f"[trust] '{skill.name}' has no approved review record; blocked — run `ask -e skill_lint {entry}` to approve")
             elif mode == "lint":
-                notes.append(f"[trust] '{skill.name}' not yet reviewed; allowed pending triggered `skill_lint` (a FAIL verdict drops it on declare)")
+                notes.append(f"[trust] '{skill.name}' not yet reviewed; allowed pending triggered `skill_lint` (a FAIL verdict blocks it on use)")
+                skill.trust_status = "unreviewed"
                 kept.append(skill)
             else:
                 notes.append(f"[trust] '{skill.name}' not yet reviewed; allowed (advisory)")
+                skill.trust_status = "unreviewed"
                 kept.append(skill)
     return kept, notes
 

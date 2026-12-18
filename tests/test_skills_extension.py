@@ -181,6 +181,20 @@ class CatalogInjectionTests(FixtureMixin):
         self.assertIn("older than", out)
 
 
+    def test_catalog_visible_without_read_or_run_in_state_or_none(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent(state_name="none")
+        ext = _skills_ext(agent)
+        out_none = ext.prompt_instructions(agent, {}, ["set_state"], interactive=True)
+        self.assertIn("`alpha`", out_none)
+        self.assertIn("Transition to or create a state", out_none)
+
+        agent.states["init"] = {"allowed_tools": ["create_state", "set_state"]}
+        agent.state_name = "init"
+        out_init = ext.prompt_instructions(agent, agent.states["init"], ["create_state", "set_state"], interactive=True)
+        self.assertIn("`alpha`", out_init)
+
+
 class ToolSchemaTests(FixtureMixin):
     def test_augments_only_read_and_run_schemas(self):
         (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
@@ -195,6 +209,42 @@ class ToolSchemaTests(FixtureMixin):
         self.assertIn("skill://<name>", tools_by_name["read"]["parameters"]["properties"]["target"]["description"])
         self.assertIn("skill://<name>/scripts/<script>", tools_by_name["run"]["parameters"]["properties"]["command"]["description"])
         self.assertNotIn("skill://", tools_by_name["set_state"]["description"])
+
+    def test_skills_only_and_grant_mutate_tools_and_block_general_access(self):
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        # Case 1: state lacks general read/run, grants skills-only read
+        agent = _make_agent(
+            state_name="init",
+            profile_ext={"skills": {**self.config, "trust": "off", "grant": ["read"]}},
+        )
+        agent.states["init"] = {"allowed_tools": ["create_state", "set_state"]}
+        agent.profile["tools"] = ["create_state", "set_state"]
+        payload = asyncio.run(agent.get_api_payload([{"role": "system", "content": "Base"}], {}, interactive=True))
+        tools_by_name = {t["function"]["name"]: t["function"] for t in payload["tools"]}
+        self.assertIn("read", tools_by_name)
+        self.assertNotIn("run", tools_by_name)
+        self.assertIn("General filesystem and URL reads are disabled", tools_by_name["read"]["description"])
+        self.assertTrue(agent.is_tool_allowed("read"))
+        res_plain = asyncio.run(ask._run_tool(
+            {"id": "c1", "function": {"name": "read", "arguments": json.dumps({"target": str(self.builtin / "alpha.md")})}},
+            agent.ctx, agent, [],
+        ))
+        self.assertIn("restricted to 'skill://' targets", res_plain["content"])
+        res_skill = asyncio.run(ask._run_tool(
+            {"id": "c2", "function": {"name": "read", "arguments": json.dumps({"target": "skill://alpha"})}},
+            agent.ctx, agent, [],
+        ))
+        self.assertIn("ACTIVE SKILL: alpha", res_skill["content"])
+
+        # Case 2: state has run in allowed_tools, mutated to skills_only
+        agent.states["act"] = {"allowed_tools": ["run", "set_state"], "extensions": {"skills": {**self.config, "trust": "off", "skills_only": ["run"]}}}
+        agent.profile["tools"] = ["run", "set_state"]
+        agent.state_name = "act"
+        res_shell = asyncio.run(ask._run_tool(
+            {"id": "c3", "function": {"name": "run", "arguments": json.dumps({"command": "ls"})}},
+            agent.ctx, agent, [],
+        ))
+        self.assertIn("restricted to 'skill://' script commands", res_shell["content"])
 
 
 class InertnessTests(FixtureMixin):
