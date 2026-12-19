@@ -230,6 +230,13 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         self.assertFalse((d / "scripts" / "__pycache__").exists())
 
     def test_sandbox_custom_skill_prompts_once_and_binds_or_honors_option(self):
+        # Force masked-root detection: the bind flow must be exercised regardless
+        # of where tempfile places the fixture (/tmp locally, /build/... in the
+        # nix sandbox, which is not a masked root).
+        from assets.extensions.skills import SkillsExtension
+        orig_masked = SkillsExtension._is_masked_by_sandbox
+        SkillsExtension._is_masked_by_sandbox = staticmethod(lambda path: True)
+        self.addCleanup(setattr, SkillsExtension, "_is_masked_by_sandbox", orig_masked)
         d = self.custom / "mysandboxskill"
         (d / "scripts").mkdir(parents=True)
         (d / "SKILL.md").write_text(skill_file("mysandboxskill"))
