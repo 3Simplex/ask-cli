@@ -389,23 +389,20 @@ def _hash_file_bytes(data: bytes) -> str:
 
 
 def content_hash(path) -> str:
-    """sha256 of a skill's content, in the review-record form 'sha256:<hex>'.
+    """sha256 of a single skill file's content, in the review-record form
+    'sha256:<hex>'.
 
-    Single-file skills hash the file's bytes. Folder skills hash a canonical
-    manifest of every file under the root (sorted relative paths + per-file
-    digests), so tampering with references/ or scripts/ is detected too.
-    Shebangs are normalized in both branches (see _SHEBANG_INTERPRETER_
-    PLACEHOLDER). Deterministic: same content in, same hash out.
+    Review records are keyed and hashed PER FILE: folder skills are gated one
+    file at a time ('<name>/<relpath>'), so callers resolve a folder to its
+    entry file (see skill_review.entry_file) before hashing. The shebang is
+    normalized (see _SHEBANG_INTERPRETER_PLACEHOLDER). Deterministic: same
+    content in, same hash out.
     """
     p = Path(path)
     if p.is_file():
         return f"sha256:{_hash_file_bytes(p.read_bytes())}"
     if p.is_dir():
-        entries = []
-        for child in sorted(p.rglob("*"), key=lambda c: c.relative_to(p).as_posix()):
-            if child.is_file():
-                rel = child.relative_to(p).as_posix()
-                entries.append(f"{rel}\n{_hash_file_bytes(child.read_bytes())}")
-        manifest = "\n".join(entries)
-        return f"sha256:{hashlib.sha256(manifest.encode('utf-8')).hexdigest()}"
+        raise IsADirectoryError(
+            f"content_hash is file-only; hash the entry file instead (got directory: {p})"
+        )
     raise FileNotFoundError(f"skill path does not exist: {p}")

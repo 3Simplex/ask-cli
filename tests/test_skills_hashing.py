@@ -71,26 +71,15 @@ class ShebangNormalizationTests(unittest.TestCase):
             "sha256:" + hashlib.sha256(content).hexdigest(),
         )
 
-    def test_folder_branch_normalizes_shebangs_too(self):
-        def build(shebang_line):
-            d = self.root / ("d_" + str(abs(hash(shebang_line))))
-            (d / "scripts").mkdir(parents=True)
-            (d / "SKILL.md").write_text(_skill_md("f", "# folder body"))
-            (d / "scripts" / "s.sh").write_bytes(
-                shebang_line + b"\necho same body\n".replace(b"\necho", b"\necho", 1)
-            )
-            return d
-        # (build two folders differing only in the shebang interpreter path)
-        d1 = self.root / "f1"
-        d2 = self.root / "f2"
-        for d, line in ((d1, b"#!/usr/bin/env bash"), (d2, b"#!/nix/store/zzz-bash/bin/bash")):
-            (d / "scripts").mkdir(parents=True)
-            (d / "SKILL.md").write_text(_skill_md("f", "# folder body"))
-            (d / "scripts" / "s.sh").write_bytes(line + b"\necho same body\n")
-        self.assertEqual(content_hash(d1), content_hash(d2))
-        # and a body change inside the folder still diverges
-        (d2 / "scripts" / "s.sh").write_bytes(b"#!/nix/store/zzz-bash/bin/bash\necho DIFFERENT\n")
-        self.assertNotEqual(content_hash(d1), content_hash(d2))
+    def test_scripts_inside_folders_hash_per_file(self):
+        # Folder skills are hashed per file (shebang normalization included):
+        # two same-bodied scripts differing only in the shebang interpreter
+        # path hash identically; a body change still diverges.
+        s1 = self._write("s1.sh", b"#!/usr/bin/env bash\necho same body\n")
+        s2 = self._write("s2.sh", b"#!/nix/store/zzz-bash/bin/bash\necho same body\n")
+        self.assertEqual(content_hash(s1), content_hash(s2))
+        s2.write_bytes(b"#!/nix/store/zzz-bash/bin/bash\necho DIFFERENT\n")
+        self.assertNotEqual(content_hash(s1), content_hash(s2))
 
 
 class SymlinkEscapeTests(unittest.TestCase):

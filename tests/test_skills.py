@@ -287,29 +287,15 @@ class ContentHash(unittest.TestCase):
         f.write_text("hello!")
         self.assertNotEqual(h1, content_hash(f))
 
-    def test_folder_hash_covers_references_and_scripts(self):
+    def test_directory_target_is_rejected(self):
+        # content_hash is file-only: review records are keyed and hashed per
+        # file ('<name>/<relpath>'), and callers resolve a folder to its entry
+        # file (skill_review.entry_file) before hashing.
         d = self.root / "skilldir"
         d.mkdir()
         (d / "SKILL.md").write_text("body")
-        (d / "references").mkdir()
-        (d / "references" / "r.md").write_text("ref")
-        (d / "scripts").mkdir()
-        (d / "scripts" / "s.sh").write_text("#!/bin/sh\n")
-        h1 = content_hash(d)
-        (d / "references" / "r.md").write_text("ref changed")
-        self.assertNotEqual(h1, content_hash(d))
-        h2 = content_hash(d)
-        (d / "scripts" / "s.sh").write_text("#!/bin/sh\necho hi\n")
-        self.assertNotEqual(h2, content_hash(d))
-
-    def test_identical_folders_hash_equal(self):
-        def build(name):
-            d = self.root / name
-            (d / "references").mkdir(parents=True)
-            (d / "SKILL.md").write_text("body")
-            (d / "references" / "r.md").write_text("ref")
-            return d
-        self.assertEqual(content_hash(build("one")), content_hash(build("two")))
+        with self.assertRaises(IsADirectoryError):
+            content_hash(d)
 
     def test_missing_path_raises(self):
         with self.assertRaises(FileNotFoundError):
