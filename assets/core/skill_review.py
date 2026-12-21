@@ -245,6 +245,93 @@ def write_record(store_path, skill_name: str, record: dict) -> None:
     p.write_text(json.dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
 
 
+def _live_file_keys(skills_dir) -> set:
+    """Record keys whose file exists under one skills dir.
+
+    Keys are built exactly the way the review pipeline builds them
+    (check_skills.py / skill_lint / skill_hash): the '<name>' or
+    '<folder>/<relpath>' of every FILE under the dir. Folder skills
+    contribute one key per file, never the directory itself. Invalid
+    entries count as live too: an invalid-but-present skill file with a
+    record is not stale, and pruning it would lose the review for a file
+    the user can simply fix.
+    """
+    keys: set = set()
+    d = Path(skills_dir)
+    if not d.is_dir():
+        return keys
+    # Enumerate entries directly (not via scan_skills) so INVALID skill
+    # entries count as live too: their files are on disk, and pruning their
+    # records would destroy a review the user needs to fix the skill.
+    for entry in sorted(d.iterdir()):
+        if entry.is_file() and entry.suffix == ".md" and entry.name != STORE_FILENAME:
+            keys.add(entry.stem)
+        elif entry.is_dir() and entry.name != "__pycache__":
+            for child in sorted(entry.rglob("*"), key=lambda c: c.relative_to(entry).as_posix()):
+                if child.is_file():
+                    keys.add(f"{entry.name}/{child.relative_to(entry).as_posix()}")
+    return keys
+
+
+def _owning_skills_dir_for_store(store_path, builtin_dir=None, custom_dir=None) -> Optional[Path]:
+    """The skills dir that owns a reviews.json store, or None.
+
+    Mirrors resolve_store's routing in reverse: a store under the developer
+    base (injected or structural) is owned by that dir; a store under the
+    custom dir is owned by it; anything else owns nothing.
+    """
+    store = Path(store_path).resolve()
+    base = _resolve_developer_base(store.parent, builtin_dir=builtin_dir)
+    if base is not None:
+        return Path(base)
+    if custom_dir is None:
+        custom_dir = skills.default_custom_dir()
+    custom = Path(os.path.expanduser(str(custom_dir))).resolve()
+    try:
+        store.parent.relative_to(custom)
+    except ValueError:
+        return None
+    return custom
+
+
+def prune_stale_records(store_path, builtin_dir=None, custom_dir=None) -> List[str]:
+    """Drop review-store records whose keyed skill file no longer exists.
+
+    The store is the source of truth for CURRENT verdicts, so a record for
+    a deleted skill is simply wrong, and dead records let the store drift
+    further from reality. Pruning is safe: a later review of same-named
+    content rewrites the record. The store is pruned only against the
+    skills dir that owns it — the same domain resolve_store routes records
+    by (developer store <-> builtin dir; any other store <-> custom dir).
+
+    The AUDIT log is never touched: it stays append-only as the durable
+    record of what was reviewed and decided, including reviews of files
+    since deleted.
+
+    Returns the dropped keys, sorted.
+    """
+    store = Path(store_path).resolve()
+    records = load_records(store)
+    if not records:
+        return []
+    # Which skills dir owns this store? Mirror resolve_store's routing: a
+    # developer-domain store is pruned against the builtin dir; a user-store
+    # path (under the custom dir) against the custom dir; anything else has
+    # no skills dir to check against and is left alone.
+    # A store outside both domains has no skills dir to check against: the
+    # caller cannot know which content the keys referred to, so leave it alone.
+    owning_skills_dir = _owning_skills_dir_for_store(store, builtin_dir=builtin_dir, custom_dir=custom_dir)
+    if owning_skills_dir is None:
+        return []
+    live = _live_file_keys(owning_skills_dir)
+    stale = sorted(key for key in records if key not in live)
+    if not stale:
+        return []
+    kept = {key: rec for key, rec in records.items() if key in live}
+    store.write_text(json.dumps(kept, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return stale
+
+
 def make_record(skill_path, verdict: str = "PASS", reasoning: str = "", skill_root=None) -> Tuple[str, dict]:
     """Build the review record for a skill file. Returns (record_key, record).
 

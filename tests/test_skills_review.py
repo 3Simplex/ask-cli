@@ -23,6 +23,7 @@ from assets.core.skill_review import (
     EVALUATOR_VERSION,
     load_records,
     make_record,
+    prune_stale_records,
     resolve_store,
     write_record,
 )
@@ -633,6 +634,106 @@ class FolderSkillReviewTests(ReviewFixture):
         }))
         self.assertEqual(result.status, "FAIL")
         self.assertIn("binary", result.reasoning.lower())
+
+
+class PruneStaleRecordsTests(unittest.TestCase):
+    """prune_stale_records drops records whose keyed file is gone (proposal #1).
+
+    The store is the source of truth for CURRENT verdicts, so dead records
+    are pruned; the audit log is append-only and never touched.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        self.builtin = self.root / "assets" / "skills"
+        self.custom = self.root / "custom"
+        self.builtin.mkdir(parents=True)
+        self.custom.mkdir(parents=True)
+
+    def _file_skill(self, d, name):
+        f = d / f"{name}.md"
+        f.write_text(f"---\nname: {name}\ndescription: d\nversion: 1.0.0\n---\nbody\n")
+        return f
+
+    def _folder_skill(self, d, name):
+        root = d / name
+        (root / "references").mkdir(parents=True)
+        (root / "SKILL.md").write_text(f"---\nname: {name}\ndescription: d\nversion: 1.0.0\n---\nbody\n")
+        (root / "references" / "r.md").write_text("ref")
+        return root
+
+    def test_developer_store_prunes_deleted_file_records(self):
+        live = self._file_skill(self.builtin, "a")
+        folder = self._folder_skill(self.builtin, "f")
+        store = self.builtin / "reviews.json"
+        write_record(store, "a", {"hash": content_hash(live), "verdict": "PASS"})
+        write_record(store, "f/SKILL.md", {"hash": content_hash(folder / "SKILL.md"), "verdict": "PASS"})
+        write_record(store, "f/references/r.md", {"hash": content_hash(folder / "references" / "r.md"), "verdict": "PASS"})
+        write_record(store, "gone.md", {"hash": "sha256:dead", "verdict": "PASS"})
+
+        dropped = prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(dropped, ["gone.md"])
+        self.assertEqual(set(load_records(store)), {"a", "f/SKILL.md", "f/references/r.md"})
+
+    def test_deleted_companion_record_pruned_but_siblings_kept(self):
+        folder = self._folder_skill(self.builtin, "f")
+        store = self.builtin / "reviews.json"
+        write_record(store, "f/SKILL.md", {"hash": "x", "verdict": "PASS"})
+        write_record(store, "f/references/r.md", {"hash": "y", "verdict": "PASS"})
+        (folder / "references" / "r.md").unlink()
+        dropped = prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(dropped, ["f/references/r.md"])
+        self.assertEqual(set(load_records(store)), {"f/SKILL.md"})
+
+    def test_user_store_prunes_against_custom_dir_only(self):
+        live = self._file_skill(self.custom, "keep")
+        store = self.custom / "reviews.json"
+        write_record(store, "keep", {"hash": content_hash(live), "verdict": "PASS"})
+        write_record(store, "deleted", {"hash": "sha256:z", "verdict": "PASS"})
+        dropped = prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(dropped, ["deleted"])
+        self.assertEqual(set(load_records(store)), {"keep"})
+
+    def test_store_outside_both_domains_is_untouched(self):
+        outside = self.root / "elsewhere"
+        outside.mkdir()
+        store = outside / "reviews.json"
+        write_record(store, "orphan", {"hash": "sha256:z", "verdict": "PASS"})
+        self.assertEqual(prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom), [])
+        self.assertEqual(set(load_records(store)), {"orphan"})
+
+    def test_noop_when_store_missing_or_empty(self):
+        missing = self.custom / "reviews.json"
+        self.assertEqual(prune_stale_records(missing, builtin_dir=self.builtin, custom_dir=self.custom), [])
+        store = self.custom / "reviews.json"
+        store.write_text("{}\n")
+        self.assertEqual(prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom), [])
+
+    def test_invalid_but_present_skill_file_is_not_pruned(self):
+        # A broken skill file with a record is not stale — the file is still
+        # on disk and the user can fix it without losing the review.
+        bad = self.builtin / "broken.md"
+        bad.write_text("not a skill at all\n")
+        store = self.builtin / "reviews.json"
+        write_record(store, "broken", {"hash": "sha256:q", "verdict": "FAIL", "reasoning": "no frontmatter"})
+        self.assertEqual(prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom), [])
+        self.assertIn("broken", load_records(store))
+
+    def test_audit_log_never_touched(self):
+        # prune writes only the store; the sibling audit trail is left alone.
+        log = self.root / "skill_reviews" / "audit.jsonl"
+        log.parent.mkdir(parents=True)
+        log.write_text('{"skill": "gone.md", "status": "PASS"}\n')
+        self._file_skill(self.builtin, "a")
+        store = self.builtin / "reviews.json"
+        write_record(store, "a", {"hash": "x", "verdict": "PASS"})
+        write_record(store, "gone.md", {"hash": "y", "verdict": "PASS"})
+        prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertIn("gone.md", log.read_text())
+
+
 
 
 if __name__ == "__main__":
