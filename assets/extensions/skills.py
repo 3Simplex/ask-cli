@@ -89,7 +89,7 @@ def _format_entry_body(skill_name: str, raw_text: str, ttl: Optional[int] = None
     lines = body.splitlines()
     if lines and lines[-1].strip() == SKILL_EOF_MARKER:
         body = "\n".join(lines[:-1]).rstrip()
-    hdr = f"=== ACTIVE SKILL: {skill_name} (ttl: {ttl} turn(s)) ===" if ttl is not None else f"=== ACTIVE SKILL: {skill_name} ==="
+    hdr = f"=== ACTIVE SKILL: {skill_name} (ttl: {ttl} user turn(s)) ===" if ttl is not None else f"=== ACTIVE SKILL: {skill_name} ==="
     return f"{hdr}\n{body}" if body else hdr
 
 
@@ -384,8 +384,10 @@ class SkillsExtension(BaseToolExtension):
             lines.append("  Usage: " + "; ".join(usage_parts) + "." + suffix)
             if read_mode != "off" and self.declaration_ttl is not None:
                 lines.append(
-                    f"  Retention: loaded skill/reference reads stay visible for {self.declaration_ttl} turn(s) "
-                    "before becoming `[Output expired]`; retain key facts or re-read via `skill://` if needed later."
+                    f"  Retention: loaded skill/reference reads stay visible for {self.declaration_ttl} "
+                    f"USER turn(s) (one user message through the agent's full reply to it, however many "
+                    f"assistant messages and tool calls that reply contains) before becoming "
+                    "`[Output expired]`; retain key facts or re-read via `skill://` if needed later."
                 )
         else:
             lines.append(
@@ -691,7 +693,7 @@ class SkillsExtension(BaseToolExtension):
             rel_target = file_path.relative_to(entry.root).as_posix() if entry.root else file_path.name
             target_key = entry.name if file_path == entry.path else f"{entry.name}/{rel_target}"
             eff_ttl = agent.ttl_override("read", extension_ttl=self.declaration_ttl) if hasattr(agent, "ttl_override") else self.declaration_ttl
-            ttl_note = f"ttl={eff_ttl} turn(s)" if eff_ttl is not None else "retained"
+            ttl_note = f"ttl={eff_ttl} user turn(s)" if eff_ttl is not None else "retained"
             try:
                 cur_hash = content_hash(file_path)
             except Exception:
@@ -704,6 +706,8 @@ class SkillsExtension(BaseToolExtension):
                 keep["ttl"] = eff_ttl
                 keep["remaining_turns"] = eff_ttl
                 keep["expired"] = (eff_ttl == 0)
+                if eff_ttl is not None:
+                    keep["ttl_unit"] = "user_turn"
                 for stale in live_blocks:
                     if stale is not keep:
                         stale["expired"] = True
@@ -748,6 +752,11 @@ class SkillsExtension(BaseToolExtension):
                     for b in ret_msg["blocks"]:
                         if isinstance(b, dict):
                             b["extension"] = "skills"
+                            # declaration_ttl counts USER turns (one per user
+                            # message), not assistant messages — tick_turn_blocks
+                            # skips these; tick_user_turn_blocks owns them.
+                            if eff_ttl is not None:
+                                b["ttl_unit"] = "user_turn"
                             b["skill_name"] = entry.name
                             b["skill_target"] = target_key
                             b["file_hash"] = cur_hash
@@ -761,6 +770,10 @@ class SkillsExtension(BaseToolExtension):
                     blk["skill_name"] = entry.name
                     blk["skill_target"] = target_key
                     blk["file_hash"] = cur_hash
+                    # declaration_ttl counts USER turns, not assistant messages
+                    # (see tick_user_turn_blocks in assets/core/blocks.py).
+                    if eff_ttl is not None:
+                        blk["ttl_unit"] = "user_turn"
                     ret_msg["blocks"] = [blk]
             return ret_msg
 

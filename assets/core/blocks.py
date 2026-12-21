@@ -16,6 +16,7 @@ class ContentBlock:
     visible_to_user: bool = True            # Controls user-facing rendering
     expired: bool = False                   # Set permanently on state exit or deletion
     remaining_turns: Optional[int] = None   # Countdown for turn-based TTLs
+    ttl_unit: Optional[str] = None          # "user_turn" when the countdown counts USER turns; None = per assistant message
 
     def __post_init__(self) -> None:
         if isinstance(self.ttl, int) and not isinstance(self.ttl, bool):
@@ -38,13 +39,21 @@ def expire_state_blocks(internal_msgs: Optional[List[Dict[str, Any]]], state_nam
                     if not b["states"]:
                         b["expired"] = True
 
-def tick_turn_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_state: str) -> None:
-    """Decrement turn-based TTL blocks visible in current_state and expire at 0."""
+def _tick_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_state: str, *, unit: str) -> None:
+    """Decrement TTL blocks whose ttl_unit matches `unit` and visible in current_state.
+
+    A block's ttl_unit is "user_turn" when its countdown ticks once per user
+    message (skills declarations); anything else (ttl_unit None/absent) ticks
+    per assistant message via tick_turn_blocks. Exactly one of the two tick
+    functions decrements any given block — no double-ticking.
+    """
     if not internal_msgs:
         return
     for m in internal_msgs:
         for b in m.get("blocks") or []:
             if b.get("expired"):
+                continue
+            if (b.get("ttl_unit") is not None) != (unit == "user_turn"):
                 continue
             rem = b.get("remaining_turns")
             if rem is None:
@@ -60,6 +69,26 @@ def tick_turn_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_stat
             b["remaining_turns"] = rem
             if rem <= 0:
                 b["expired"] = True
+
+
+def tick_turn_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_state: str) -> None:
+    """Decrement per-assistant-message TTL blocks visible in current_state and expire at 0.
+
+    Blocks marked ttl_unit="user_turn" (skills declarations) are skipped —
+    they are counted by tick_user_turn_blocks, once per user message.
+    """
+    _tick_blocks(internal_msgs, current_state, unit="assistant_message")
+
+
+def tick_user_turn_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_state: str) -> None:
+    """Decrement user-turn TTL blocks (ttl_unit="user_turn") visible in current_state.
+
+    Called once when a new user message is processed, BEFORE the agent loop.
+    A skill declaration loaded with ttl=3 therefore survives an entire
+    tool-heavy turn (any number of assistant messages and tool calls) and
+    expires after 3 user messages.
+    """
+    _tick_blocks(internal_msgs, current_state, unit="user_turn")
 
 def project_blocks_for_state(blocks: List[Dict[str, Any]], current_state: str, is_tool_msg: bool = False) -> Union[str, List[Dict[str, Any]]]:
     """Project a message's blocks into visible text (or multimodal parts list) for the active state."""

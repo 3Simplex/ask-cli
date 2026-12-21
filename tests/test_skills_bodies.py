@@ -13,7 +13,7 @@ from pathlib import Path
 import ask
 from assets.agent import Agent
 from assets.context import AskContext
-from assets.core.blocks import tick_turn_blocks
+from assets.core.blocks import tick_turn_blocks, tick_user_turn_blocks
 from assets.core.skill_review import make_record, resolve_store, write_record
 from assets.core.skills import SKILL_EOF_MARKER
 
@@ -116,16 +116,17 @@ class BodyFixtureMixin(unittest.TestCase):
 
 
 class SkillToolExecutionTests(BodyFixtureMixin):
-    def test_read_skill_entry_strips_frontmatter_and_expires_after_ttl(self):
+    def test_read_skill_entry_strips_frontmatter_and_expires_after_user_turns(self):
         p = self.write_skill("alpha", body="ALPHA-LOADED-BODY")
         self.approve(p)
         agent = self.make_agent()
         tool_msg = self.run_tool(agent, "read", {"target": "skill://alpha"})
-        self.assertIn("=== ACTIVE SKILL: alpha (ttl: 3 turn(s)) ===", tool_msg["content"])
+        self.assertIn("=== ACTIVE SKILL: alpha (ttl: 3 user turn(s)) ===", tool_msg["content"])
         self.assertIn("ALPHA-LOADED-BODY", tool_msg["content"])
         self.assertNotIn("version: 1.0.0", tool_msg["content"])
         self.assertNotIn(SKILL_EOF_MARKER, tool_msg["content"])
         self.assertEqual(tool_msg["blocks"][0]["ttl"], 3)
+        self.assertEqual(tool_msg["blocks"][0]["ttl_unit"], "user_turn")
         self.assertIn("SKILL_ACTIVATED", agent.ctx.journal.names())
 
         history = [
@@ -133,10 +134,47 @@ class SkillToolExecutionTests(BodyFixtureMixin):
             {"id": "ast_1", "role": "assistant", "content": "", "tool_calls": [{"id": "call_read", "function": {"name": "read"}}]},
             tool_msg,
         ]
-        for _ in range(3):
+        # Per-assistant-message ticking must NOT touch a user-turn block.
+        for _ in range(5):
             tick_turn_blocks(history, agent.state_name)
+        self.assertEqual(tool_msg["blocks"][0]["remaining_turns"], 3)
+        self.assertFalse(tool_msg["blocks"][0]["expired"])
+        payload = asyncio.run(agent.get_api_payload(history, {}, interactive=True))
+        self.assertEqual(payload["messages"][2]["content"], "=== ACTIVE SKILL: alpha (ttl: 3 user turn(s)) ===\nALPHA-LOADED-BODY")
+
+        # Three user turns expire it.
+        for _ in range(3):
+            tick_user_turn_blocks(history, agent.state_name)
+        self.assertEqual(tool_msg["blocks"][0]["remaining_turns"], 0)
+        self.assertTrue(tool_msg["blocks"][0]["expired"])
         payload = asyncio.run(agent.get_api_payload(history, {}, interactive=True))
         self.assertEqual(payload["messages"][2]["content"], "[Output expired]")
+
+    def test_skill_survives_tool_heavy_turn(self):
+        """Proposal #3: a ttl=3 skill stays visible across a whole tool-heavy turn."""
+        p = self.write_skill("alpha", body="ALPHA-STAYS")
+        self.approve(p)
+        agent = self.make_agent()
+        tool_msg = self.run_tool(agent, "read", {"target": "skill://alpha"})
+        history = [
+            {"id": "sys", "role": "system", "content": "Base"},
+            {"id": "usr", "role": "user", "content": "do the thing"},
+            {"id": "ast_1", "role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read"}}]},
+            tool_msg,
+            {"id": "ast_2", "role": "assistant", "content": "more steps"},
+            {"id": "tool_2", "role": "tool", "tool_call_id": "c2", "name": "read", "content": "reference body"},
+            {"id": "ast_3", "role": "assistant", "content": "final reply"},
+        ]
+        history[-1]["blocks"] = [{"type": "text", "content": "final reply", "ttl": 1, "remaining_turns": 1, "expired": False}]
+        # The whole turn is many assistant messages; the skill must survive.
+        for _ in range(4):
+            tick_turn_blocks(history, agent.state_name)
+        self.assertEqual(tool_msg["blocks"][0]["remaining_turns"], 3)
+        # The unrelated ttl=1 assistant-message block DOES expire.
+        self.assertTrue(history[-1]["blocks"][0]["expired"])
+        # Next user message decrements the skill by exactly one.
+        tick_user_turn_blocks(history, agent.state_name)
+        self.assertEqual(tool_msg["blocks"][0]["remaining_turns"], 2)
 
     def test_reread_active_skill_resets_ttl_without_duplicate_copy(self):
         p = self.write_skill("alpha", body="ALPHA-UNIQUE-BODY")
@@ -151,13 +189,14 @@ class SkillToolExecutionTests(BodyFixtureMixin):
             {"id": "ast_1", "role": "assistant", "content": "", "tool_calls": [{"id": "c1", "function": {"name": "read"}}]},
             first,
         ])
-        tick_turn_blocks(history, agent.state_name)
+        tick_user_turn_blocks(history, agent.state_name)
         self.assertEqual(first["blocks"][0]["remaining_turns"], 2)
         second = asyncio.run(ask._run_tool(
             {"id": "c2", "function": {"name": "read", "arguments": json.dumps({"target": "skill://alpha"})}},
             agent.ctx, agent, history,
         ))
         self.assertEqual(first["blocks"][0]["remaining_turns"], 3)
+        self.assertEqual(first["blocks"][0]["ttl_unit"], "user_turn")
         self.assertIn("already in context", second["content"])
         self.assertNotIn("ALPHA-UNIQUE-BODY", second["content"])
 

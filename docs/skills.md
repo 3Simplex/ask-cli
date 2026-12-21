@@ -78,7 +78,7 @@ The **skills extension** (`@ask_extension(name="skills")`, subclassing
      When `-s` (`--sandbox`) is active and a custom skill folder would be hidden by
      `bwrap`'s `--tmpfs` (`/home`, `/root`, `/tmp`), the user is prompted once per
      session for a read-only bind mount unless `"sandbox_bind": true | false` is configured.
-   - Loaded skill reads default to `declaration_ttl` turns (default `3`, configurable) before expiring to `[Output expired]`.
+   - Loaded skill reads default to `declaration_ttl` USER turns (default `3`, configurable) before expiring to `[Output expired]`. One user turn = one user message plus the agent's full reply to it (any number of assistant messages and tool calls in between); a skill loaded with `ttl=3` survives an entire tool-heavy turn and expires after three further user messages.
    - Re-reading an already-active unchanged `skill://` target resets its TTL in place without duplicating the body in history (editing the file expires the stale copy and loads the updated content).
    - Catalog entries display `[trusted]`, `[unreviewed]`, or `[tampered]` badges, and active loaded reads show remaining turns in the CLI spinner (`| Skills [<target>: Nt]`).
 2. **Plain `read(<path>)` / `run(<cmd>)` stay data/command operations** — reading a file

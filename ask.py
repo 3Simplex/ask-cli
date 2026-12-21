@@ -13,7 +13,7 @@ from rich.markdown import Markdown
 from assets.context import AskContext
 from assets.core import defaults
 from assets.agent import Agent, scrub_hallucinated_ids
-from assets.core.blocks import ContentBlock, tick_turn_blocks
+from assets.core.blocks import ContentBlock, tick_turn_blocks, tick_user_turn_blocks
 from assets.core.journal import EventJournal
 from assets.core.media import build_media_part, content_char_estimate, content_to_text_summary
 from assets.core.eval_runner import post_with_soft_timer, prompt_for_budget_retry, write_debug_dump, parse_wire_response
@@ -820,6 +820,12 @@ async def main():
                 media_parts.append(part)
             msg_content = ([{"type": "text", "text": user_query}] if user_query else []) + media_parts
         internal_msgs.append({"id": gen_id("usr"), "role": "user", "content": msg_content, "gc": False})
+        # One USER TURN begins here. Blocks counted in user turns (skills
+        # declarations, ttl_unit="user_turn") tick once per user message,
+        # before the agent loop — not per assistant message. Resumed sessions
+        # with no new user query do not tick (the branch is inside
+        # "if user_query or args.media").
+        tick_user_turn_blocks(internal_msgs, agent.state_name)
         journal = getattr(ctx, "journal", None)
         if journal:
             preview = content_to_text_summary(msg_content)
