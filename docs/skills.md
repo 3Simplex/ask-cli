@@ -146,6 +146,12 @@ accessed via `read` or `run`:
     `skill_lint` once for that file (`PASS` approves and returns/runs it; `FAIL` blocks it).
 - The gate degrades to `lint` while *no* review store exists yet (a fresh checkout),
   and fails open with a console note if it ever errors.
+- **Stale records are pruned automatically.** When a keyed skill file is deleted, its
+  review record is dropped from its store at the first successful catalog scan of each
+  process (once per session; a later review of same-named content rewrites the record).
+  Invalid-but-present skills are never pruned — the file is still on disk, so the review
+  stays available to fix it — and the audit trail below is append-only and untouched.
+  Pruning is best-effort housekeeping: a failure is noted once and never fails a turn.
 
 Configure with the extension's `"trust"` key: `"enforce"` (default) | `"warn"` | `"lint"` | `"off"`.
 

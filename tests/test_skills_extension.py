@@ -86,6 +86,11 @@ class FixtureMixin(unittest.TestCase):
         self.custom.mkdir()
         self.addCleanup(self._tmp.cleanup)
         self.config = {"builtin_dir": str(self.builtin), "custom_dir": str(self.custom)}
+        # The prune-on-first-scan flag is module-level (once per process);
+        # reset it so each test observes its own first scan.
+        from assets.extensions import skills as skills_ext
+        skills_ext._reset_prune_flag()
+        self.addCleanup(skills_ext._reset_prune_flag)
 
     def approve(self, file_path):
         """Record a PASS review for a file (what skill_lint+skill_hash write)."""
@@ -486,6 +491,88 @@ class WhitelistTests(FixtureMixin):
         ext_tilde = _skills_ext(self.make_agent(extra_ext={"builtin_dir": "~/b", "custom_dir": "~/c"}))
         self.assertNotIn("~", str(ext_tilde._builtin_dir()))
         self.assertNotIn("~", str(ext_tilde._custom_dir()))
+
+
+class PruneOnFirstScanTests(FixtureMixin):
+    """The catalog scan prunes stale review records once per process.
+
+    Wiring: SkillsExtension._maybe_prune_stores runs on the FIRST successful
+    scan (module-level flag), BEFORE the trust gate reads the stores. The
+    function itself is unit-covered in test_skills_review.py.
+    """
+
+    def _notes(self, agent, ext):
+        result, _error = ext._catalog(agent)
+        return result.notes if result is not None else []
+
+    def test_deleted_skill_record_pruned_and_never_gates(self):
+        from assets.core.skill_review import load_records, resolve_store, write_record
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        store = self.builtin / "reviews.json"
+        self.approve(self.builtin / "alpha.md")          # live record for alpha
+        write_record(store, "gone", {"hash": "sha256:dead", "verdict": "PASS"})
+        agent = self.make_agent(extra_ext={"trust": "enforce"})
+        ext = _skills_ext(agent)
+        notes = self._notes(agent, ext)
+        # the stale record is gone from the store ...
+        self.assertEqual(set(load_records(store)), {"alpha"})
+        # ... and the trust gate only ever saw the live record: no unreadable/
+        # unapproved note for 'gone'.
+        self.assertFalse([n for n in notes if "gone" in n], notes)
+        self.assertIn("alpha", self._render(agent, ext))
+
+    def test_prune_failure_degrades_and_catalog_still_renders(self):
+        # A store that cannot be written makes prune raise; housekeeping must
+        # never fail a turn: the exception is contained and noted once.
+        from assets.extensions import skills as skills_ext
+        original = skills_ext.prune_stale_records
+        def _boom(*args, **kwargs):
+            raise OSError("store unwritable")
+        skills_ext.prune_stale_records = _boom
+        self.addCleanup(setattr, skills_ext, "prune_stale_records", original)
+
+        from assets.core import skills as core_skills
+        original_sink = core_skills._note_sink
+        original_emitted = set(core_skills._console_emitted)
+        messages = []
+        core_skills._note_sink = lambda prefix, message: messages.append((prefix, message))
+        core_skills._console_emitted.clear()
+        self.addCleanup(setattr, core_skills, "_note_sink", original_sink)
+        self.addCleanup(core_skills._console_emitted.clear)
+        self.addCleanup(core_skills._console_emitted.update, original_emitted)
+
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        ext = _skills_ext(agent)
+        out = ext.prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)                    # catalog unaffected
+        prune_notes = [m for (_p, m) in messages if "prune skipped" in m]
+        self.assertEqual(len(prune_notes), 1, messages)  # noted once, not per scan
+
+    def test_second_catalog_call_does_not_prune_again(self):
+        # Once per PROCESS, not once per scan: _catalog runs several times per
+        # turn, so the flag must stop any later attempt.
+        from assets.extensions import skills as skills_ext
+        calls = []
+        original = skills_ext.prune_stale_records
+        def _spy(*args, **kwargs):
+            calls.append(args[0])
+            return original(*args, **kwargs)
+        skills_ext.prune_stale_records = _spy
+        self.addCleanup(setattr, skills_ext, "prune_stale_records", original)
+
+        (self.builtin / "alpha.md").write_text(_skill_file("alpha"))
+        agent = self.make_agent()
+        ext = _skills_ext(agent)
+        self._notes(agent, ext)
+        first_round = list(calls)
+        self.assertTrue(first_round, "first scan must attempt a prune")
+        ext._catalog(agent)
+        ext._catalog(agent)
+        self.assertEqual(calls, first_round, "prune must run at most once per process")
+
+    def _render(self, agent, ext):
+        return ext.prompt_instructions(agent, {}, ["read"], interactive=True)
 
 
 if __name__ == "__main__":

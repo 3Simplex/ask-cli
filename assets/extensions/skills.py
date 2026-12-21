@@ -25,15 +25,25 @@ from assets.core import defaults
 from assets.core.registry import ask_extension
 from assets.core.skill_review import (
     DEFAULT_TRUST_MODE,
+    STORE_FILENAME,
     TRUST_MODES,
     _resolve_developer_base,
     _symlink_escapes,
     apply_trust_gate,
+    prune_stale_records,
     record_key,
     resolve_store,
     trust_record,
 )
-from assets.core.skills import SKILL_EOF_MARKER, ScanResult, console_note, content_hash, scan_skills
+from assets.core.skills import (
+    SKILL_EOF_MARKER,
+    ScanResult,
+    _default_builtin_dir,
+    console_note,
+    content_hash,
+    default_custom_dir,
+    scan_skills,
+)
 from assets.extensions.base import BaseToolExtension
 
 _SKILL_SCHEME = "skill://"
@@ -102,6 +112,18 @@ def _console_note(message: str, *, once: bool = False) -> None:
     so they surface once per process instead of once per turn.
     """
     console_note("[yellow]skills:[/yellow]", message, once=once)
+
+
+# Prune-on-scan guard: stale review records are housekeeping, so pruning runs
+# at most ONCE PER PROCESS, on the first successful catalog scan. Extensions
+# are re-instantiated every call, so the flag must be module-level.
+_SKILLS_PRUNE_DONE = False
+
+
+def _reset_prune_flag() -> None:
+    """Reset the once-per-process prune flag (test seam only)."""
+    global _SKILLS_PRUNE_DONE
+    _SKILLS_PRUNE_DONE = False
 
 
 def _active_skills_spinner_suffix(internal_msgs) -> str:
@@ -233,6 +255,43 @@ class SkillsExtension(BaseToolExtension):
                 return Path(os.path.expanduser(cfg["custom_skills_dir"].strip()))
         return None
 
+    def _maybe_prune_stores(self, agent, result) -> None:
+        """Once per process, drop review records whose keyed file is deleted.
+
+        Housekeeping only, not correctness: a record for a deleted skill is
+        inert (the file is not in the catalog and the gate keys lookups by
+        catalog skills), so pruning runs on the FIRST successful catalog scan
+        of the session and never again. Stores are derived exactly the way the
+        trust gate resolves them — per catalog skill PLUS each scanned dir's
+        own store (a dir whose skills were ALL deleted contributes no catalog
+        entries, yet its records are still stale). Best-effort by contract:
+        a prune failure must never fail a turn, so it is noted once and
+        swallowed. The audit log is append-only and never touched here.
+        """
+        global _SKILLS_PRUNE_DONE
+        if _SKILLS_PRUNE_DONE:
+            return
+        _SKILLS_PRUNE_DONE = True  # set BEFORE the work: one attempt per process
+        builtin_dir = self._builtin_dir()
+        custom_dir = self._custom_dir(agent)
+        try:
+            stores = set()
+            for s in result.skills:
+                target = s.root if getattr(s, "is_folder", False) else s.path
+                stores.add(resolve_store(target, builtin_dir=builtin_dir, custom_dir=custom_dir))
+            for d in (
+                builtin_dir if builtin_dir is not None else _default_builtin_dir(),
+                custom_dir if custom_dir is not None else default_custom_dir(),
+            ):
+                stores.add(Path(os.path.expanduser(str(d))) / STORE_FILENAME)
+            dropped: List[str] = []
+            for store in sorted(stores):
+                dropped.extend(prune_stale_records(store, builtin_dir=builtin_dir, custom_dir=custom_dir))
+            if dropped:
+                _console_note(f"pruned {len(dropped)} stale review record(s): {', '.join(sorted(dropped))}")
+        except Exception as exc:  # housekeeping must never fail a turn
+            _console_note(f"stale-record prune skipped: {exc}", once=True)
+
     # --- catalog (cached on the agent, keyed on the active state) ---
 
     @staticmethod
@@ -287,6 +346,8 @@ class SkillsExtension(BaseToolExtension):
             error = str(exc)
             _console_note(f"catalog scan failed: {error}", once=True)
         if result is not None:
+            # Housekeeping before the gate reads the stores (once per process).
+            self._maybe_prune_stores(agent, result)
             try:
                 pre_names = {s.name for s in result.skills}
                 kept, gate_notes = apply_trust_gate(
