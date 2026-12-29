@@ -9,6 +9,7 @@ from rich.console import Console
 from assets.core.registry import ask_tool
 from assets.core import defaults
 from assets.core.eval_runner import dispatch_evaluator
+from assets.core.binds import get_skill_binds
 
 console = Console()
 
@@ -26,7 +27,12 @@ async def run_handler(ctx, agent, args, internal_msgs=None):
     cmd = args.get("command", "")
     if not cmd:
         return "Error: No command provided."
-    sandbox_ro_binds = args.pop("_sandbox_ro_binds", None) or []
+    # Sandbox read-only binds come ONLY from the trusted in-process channel
+    # (assets/core/binds.py), set by SkillsExtension behind the trust gate.
+    # Model-supplied args must never carry them (ask.py strips them at the
+    # boundary anyway). Snapshot once so this invocation's binds cannot
+    # shift mid-handler.
+    sandbox_ro_binds = list(get_skill_binds())
 
     # Dynamically grab the evaluator name (allows users to override via config)
     eval_name = defaults.get(ctx.config, "default_evaluator")

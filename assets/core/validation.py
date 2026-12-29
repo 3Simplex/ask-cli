@@ -115,6 +115,22 @@ def validate_context_providers(value: Any, source: str = "context_providers") ->
     return normalized, note
 
 
+def strip_model_private_args(args: Any) -> Any:
+    """Drop leading-underscore keys from model-authored tool arguments.
+
+    Underscore-prefixed keys are harness plumbing (e.g. sandbox bind mounts
+    delivered out-of-band by assets/core/binds.py). The dispatch boundary
+    strips the whole class rather than an enumerated denylist, so the next
+    private key added to the args channel cannot silently become forgeable.
+    Non-mapping input is returned unchanged (downstream error handling owns
+    that case).
+    """
+    if not isinstance(args, dict):
+        return args
+    return {k: val for k, val in args.items()
+            if not (isinstance(k, str) and k.startswith("_"))}
+
+
 def safe_merge_mappings(*mappings: Any) -> Dict:
     """Merge multiple mappings safely, coercing any non-mapping to {}.
 

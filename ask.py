@@ -19,6 +19,7 @@ from assets.core.media import build_media_part, content_char_estimate, content_t
 from assets.core.eval_runner import post_with_soft_timer, prompt_for_budget_retry, write_debug_dump, parse_wire_response
 from assets.core.models import ModelResolver
 from assets.core.registry import TOOL_REGISTRY, EVAL_REGISTRY, API_REGISTRY
+from assets.core.validation import strip_model_private_args
 
 def _load_api_modules():
     """Auto-discover and import all API provider drivers from assets/apis/"""
@@ -152,6 +153,11 @@ async def _run_tool(tc, ctx, agent, internal_msgs):
         tc_args = json.loads(tc['function']['arguments'])
     except:
         tc_args = {}
+    # Model-boundary hygiene: strip harness plumbing keys (leading '_') so
+    # model-emitted JSON can never carry privileged tool arguments (e.g.
+    # sandbox bind mounts). Extensions may still deliver trusted values
+    # inside the chain via assets/core/binds.py.
+    tc_args = strip_model_private_args(tc_args)
     tool_status = "ok"
     try:
         if name not in TOOL_REGISTRY:

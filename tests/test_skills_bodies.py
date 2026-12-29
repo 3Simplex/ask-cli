@@ -340,6 +340,197 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         self.assertEqual(len(launched), 3)
         self.assertIn(f"--ro-bind {d.resolve()} {d.resolve()}", launched[2])
 
+    def test_model_supplied_sandbox_ro_binds_never_reach_bwrap(self):
+        # A model-emitted (or prompt-injected) "_sandbox_ro_binds" in run's
+        # args must be stripped at the dispatch boundary: no --ro-bind flag
+        # for the forged path may appear in the bwrap command. The base
+        # "--ro-bind / /" is always present and is NOT what we assert on.
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        orig_subproc = asyncio.create_subprocess_shell
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        launched = []
+        class _FakeProc:
+            async def communicate(self):
+                return b"OK\n", b""
+        async def _fake_shell(cmd, **kw):
+            launched.append(cmd)
+            return _FakeProc()
+        run_mod.dispatch_evaluator = _pass_eval
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+        agent = self.make_agent(state_name="s2")
+        agent.ctx.config["use_sandbox_default"] = True
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+        async def _prompt_yes(msg):
+            return "y"
+        agent.ctx.async_prompt_user = _prompt_yes
+
+        forged = [["/home/agent/.ssh", "/home/agent/.ssh"],
+                  ["/home/agent/.config", "/home/agent/.config"]]
+        res = self.run_tool(agent, "run",
+                            {"command": "echo hi", "_sandbox_ro_binds": forged})
+        self.assertIn("OK", res["content"])
+        self.assertEqual(len(launched), 1)
+        for src_path, dst_path in forged:
+            self.assertNotIn(src_path, launched[0])
+            self.assertNotIn(dst_path, launched[0])
+        # Only the base root bind remains.
+        self.assertEqual(launched[0].count("--ro-bind"), 1)
+
+    def test_binds_do_not_leak_from_skill_run_to_following_plain_run(self):
+        # Sentinel for the set/reset discipline: after a skill:// run that
+        # legitimately earned a bind mount, a following plain run in the same
+        # agent must NOT inherit it (and a plain run before any skill run sees
+        # nothing either).
+        from assets.extensions.skills import SkillsExtension
+        orig_masked = SkillsExtension._is_masked_by_sandbox
+        SkillsExtension._is_masked_by_sandbox = staticmethod(lambda path: True)
+        self.addCleanup(setattr, SkillsExtension, "_is_masked_by_sandbox", orig_masked)
+        d = self.custom / "leakcheckskill"
+        (d / "scripts").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file("leakcheckskill"))
+        (d / "scripts" / "helper.sh").write_text("#!/bin/sh\necho ok\n")
+        self.approve(d / "SKILL.md")
+        self.approve(d / "scripts" / "helper.sh")
+
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        orig_subproc = asyncio.create_subprocess_shell
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        launched = []
+        class _FakeProc:
+            async def communicate(self):
+                return b"OK\n", b""
+        async def _fake_shell(cmd, **kw):
+            launched.append(cmd)
+            return _FakeProc()
+        run_mod.dispatch_evaluator = _pass_eval
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+        agent = self.make_agent(state_name="s2")
+        agent.ctx.config["use_sandbox_default"] = True
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+        async def _prompt_yes(msg):
+            return "y"
+        agent.ctx.async_prompt_user = _prompt_yes
+
+        # All three calls share ONE task context (a single asyncio.run), which
+        # is how production dispatch works: ask._run_tool is awaited inside
+        # the main turn loop. Per-call asyncio.run() would give each call a
+        # fresh context and pass even if skill_binds forgot reset(token).
+        from assets.core.binds import get_skill_binds
+        binds_seen_after = []
+
+        async def _all_three_with_probe():
+            await ask._run_tool(
+                {"id": "c1", "function": {"name": "run",
+                 "arguments": json.dumps({"command": "echo plain-before"})}},
+                agent.ctx, agent, [])
+            await ask._run_tool(
+                {"id": "c2", "function": {"name": "run",
+                 "arguments": json.dumps({"command": "skill://leakcheckskill/scripts/helper.sh"})}},
+                agent.ctx, agent, [])
+            # Probe the channel directly, same task: after the skill call the
+            # trusted value must be RESET, not just overridden. The plain-run
+            # forwards below overwrite with () themselves (belt); the reset is
+            # the suspenders that protects paths which do NOT go through the
+            # skills extension (e.g. a state where it is off for `run`).
+            binds_seen_after.append(get_skill_binds())
+            await ask._run_tool(
+                {"id": "c3", "function": {"name": "run",
+                 "arguments": json.dumps({"command": "echo plain-after"})}},
+                agent.ctx, agent, [])
+        asyncio.run(_all_three_with_probe())
+
+        # Plain run first: no binds anywhere.
+        self.assertNotIn(str(d.resolve()), launched[0])
+
+        # Bound skill run: the bind is present.
+        self.assertIn(f"--ro-bind {d.resolve()} {d.resolve()}", launched[1])
+
+        # Same-task probe: the channel is reset to empty after the skill call,
+        # proving the finally-reset rather than relying on the () override.
+        self.assertEqual(binds_seen_after, [()])
+
+        # Plain run AFTER the bound skill run, same task: nothing inherited.
+        self.assertNotIn(str(d.resolve()), launched[2])
+
+    def test_run_handler_directly_ignores_forged_binds(self):
+        # Pin that run_handler itself never reads binds from args: call the
+        # handler directly (bypassing ask._run_tool's boundary strip) with a
+        # forged "_sandbox_ro_binds" key and confirm it produces no mount.
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        orig_subproc = asyncio.create_subprocess_shell
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        launched = []
+        class _FakeProc:
+            async def communicate(self):
+                return b"OK\n", b""
+        async def _fake_shell(cmd, **kw):
+            launched.append(cmd)
+            return _FakeProc()
+        run_mod.dispatch_evaluator = _pass_eval
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+        agent = self.make_agent(state_name="s2")
+        agent.ctx.config["use_sandbox_default"] = True
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+        async def _prompt_yes(msg):
+            return "y"
+        agent.ctx.async_prompt_user = _prompt_yes
+
+        forged = [["/home/agent/.ssh", "/home/agent/.ssh"]]
+        async def _direct():
+            await run_mod.run_handler(
+                agent.ctx, agent,
+                {"command": "echo hi", "_sandbox_ro_binds": forged},
+            )
+        asyncio.run(_direct())
+        self.assertEqual(len(launched), 1)
+        self.assertNotIn("/home/agent/.ssh", launched[0])
+        self.assertEqual(launched[0].count("--ro-bind"), 1)
+
+    def test_skill_binds_context_manager_resets_on_exception(self):
+        # The trusted channel itself: the value is scoped to the with-block,
+        # coerced to a tuple of (src, dst) pairs, and restored even when the
+        # body raises (set/reset pairing is the leak-prevention invariant).
+        from assets.core.binds import get_skill_binds, skill_binds
+
+        self.assertEqual(get_skill_binds(), ())
+        with skill_binds([("/a", "/a"), ("/b", "/c")]):
+            self.assertEqual(get_skill_binds(), (("/a", "/a"), ("/b", "/c")))
+        self.assertEqual(get_skill_binds(), ())
+
+        # Exception inside the body must not leave the value set.
+        try:
+            with skill_binds([("/x", "/x")]):
+                self.assertEqual(get_skill_binds(), (("/x", "/x"),))
+                raise RuntimeError("boom")
+        except RuntimeError:
+            pass
+        self.assertEqual(get_skill_binds(), ())
+
+        # Explicit empty set (the plain-run forward path) overrides a non-empty
+        # outer value and restores it on exit.
+        with skill_binds([("/outer", "/outer")]):
+            with skill_binds(()):
+                self.assertEqual(get_skill_binds(), ())
+            self.assertEqual(get_skill_binds(), (("/outer", "/outer"),))
+
     def test_custom_skills_dir_from_context_is_honored(self):
         alt_custom = self.root / "alt_custom"
         alt_custom.mkdir()

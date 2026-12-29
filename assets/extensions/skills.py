@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from assets.core.blocks import ContentBlock
+from assets.core.binds import skill_binds
 from assets.core import defaults
 from assets.core.registry import ask_extension
 from assets.core.skill_review import (
@@ -843,7 +844,10 @@ class SkillsExtension(BaseToolExtension):
             if not (isinstance(raw_cmd, str) and raw_cmd.lstrip().startswith(_SKILL_SCHEME)):
                 if mode == "skills_only":
                     return {"role": "tool", "content": "Error: 'run' is restricted to 'skill://' script commands in this state."}
-                return await call_next(args)
+                # Plain (non-skill://) run: explicitly no binds — this forward
+                # did not earn any, and must never inherit an outer value.
+                with skill_binds(()):
+                    return await call_next(args)
 
             stripped = raw_cmd.strip()
             if any(tok in stripped for tok in _SHELL_META_TOKENS):
@@ -936,9 +940,11 @@ class SkillsExtension(BaseToolExtension):
                     "turn": getattr(agent, "_turn_count", 0),
                     "state": getattr(agent, "state_name", None),
                 })
-            next_args = {**args, "command": safe_cmd}
-            if sandbox_binds:
-                next_args["_sandbox_ro_binds"] = sandbox_binds
-            return await call_next(next_args)
+            # Binds ride the trusted in-process channel (ContextVar), scoped
+            # to this exact forwarded call; tool args never carry them because
+            # they are model-authored. () when no binds were granted.
+            with skill_binds(sandbox_binds):
+                next_args = {**args, "command": safe_cmd}
+                return await call_next(next_args)
 
         return await call_next(args)
