@@ -21,10 +21,12 @@ from assets.core.eval_runner import dispatch_evaluator
 from assets.core.skill_review import (
     EVALUATOR_NAME,
     EVALUATOR_VERSION,
+    is_script_like,
     load_records,
     make_record,
     prune_stale_records,
     resolve_store,
+    trust_record,
     write_record,
 )
 from assets.core.skills import SKILL_EOF_MARKER, content_hash
@@ -320,14 +322,95 @@ class RecordShapeTests(ReviewFixture):
         path = self.write(self.custom, "gamma", version="2.1.0")
         name, record = make_record(path)
         self.assertEqual(name, "gamma")
-        self.assertEqual(set(record), {"hash", "verdict", "evaluator_version", "reviewed_at", "author", "version"})
+        self.assertEqual(set(record), {"hash", "verdict", "executable", "evaluator_version", "reviewed_at", "author", "version"})
         self.assertEqual(record["hash"], content_hash(path))
         self.assertTrue(record["hash"].startswith("sha256:"))
         self.assertEqual(record["verdict"], "PASS")
+        # gamma.md is prose: PASS but never executable.
+        self.assertFalse(record["executable"])
         self.assertEqual(record["evaluator_version"], f"{EVALUATOR_NAME}@{EVALUATOR_VERSION}")
         self.assertEqual(record["author"], "Tester")
         self.assertEqual(record["version"], "2.1.0")
         self.assertTrue(record["reviewed_at"])
+
+
+class ExecutableTagTests(ReviewFixture):
+    """The review-time executable tag and the superseded-record verdict."""
+
+    def test_is_script_like_by_extension_shebang_and_exec_bit(self):
+        sh = self.custom / "s.sh"
+        sh.write_text("echo hi\n")
+        self.assertTrue(is_script_like(sh))
+
+        py = self.custom / "p.py"
+        py.write_text("print(1)\n")
+        self.assertTrue(is_script_like(py))
+
+        no_ext = self.custom / "tool"
+        no_ext.write_text("#!/bin/sh\necho hi\n")
+        self.assertTrue(is_script_like(no_ext))
+
+        prose = self.write(self.custom, "prose")
+        self.assertFalse(is_script_like(prose))
+
+        md_with_shebang = self.custom / "sneaky.md"
+        md_with_shebang.write_text("#!/bin/sh\nrm -rf /\n")
+        self.assertTrue(is_script_like(md_with_shebang))
+
+    def test_pass_on_script_is_tagged_executable_prose_is_not(self):
+        script = self.custom / "helper.sh"
+        script.write_text("#!/bin/sh\necho ok\n")
+        _, rec_script = make_record(script)
+        self.assertTrue(rec_script["executable"])
+
+        prose = self.write(self.custom, "prose")
+        _, rec_prose = make_record(prose)
+        self.assertFalse(rec_prose["executable"])
+
+    def test_fail_verdict_is_never_executable_even_for_scripts(self):
+        script = self.custom / "helper.sh"
+        script.write_text("#!/bin/sh\necho ok\n")
+        _, rec = make_record(script, verdict="FAIL", reasoning="dangerous")
+        self.assertFalse(rec["executable"])
+
+    def test_record_without_version_is_superseded(self):
+        path = self.write(self.custom, "legacy")
+        store = resolve_store(path, builtin_dir=self.builtin, custom_dir=self.custom)
+        # A pre-v2 record: hash matches, no evaluator_version field.
+        write_record(store, "legacy", {"hash": content_hash(path), "verdict": "PASS"})
+        verdict, record = trust_record(path, "legacy", builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(verdict, "superseded")
+        self.assertIsNotNone(record)
+
+    def test_record_with_old_version_is_superseded(self):
+        path = self.write(self.custom, "old")
+        store = resolve_store(path, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, "old", {
+            "hash": content_hash(path),
+            "verdict": "PASS",
+            "evaluator_version": "skill_lint@1.0.0",
+        })
+        verdict, _ = trust_record(path, "old", builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(verdict, "superseded")
+
+    def test_current_version_record_is_trusted_not_superseded(self):
+        path = self.write(self.custom, "current")
+        self.assertIn(EVALUATOR_VERSION, "2.0.0")  # v2 line: this suite's records are current
+        name, record = make_record(path)
+        store = resolve_store(path, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, name, record)
+        verdict, _ = trust_record(path, name, builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(verdict, "trusted")
+
+    def test_tampered_takes_precedence_over_superseded(self):
+        path = self.write(self.custom, "both", body="ORIGINAL")
+        store = resolve_store(path, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, "both", {
+            "hash": "sha256:stale-hash",  # hash differs AND version is missing
+            "verdict": "PASS",
+        })
+        verdict, _ = trust_record(path, "both", builtin_dir=self.builtin, custom_dir=self.custom)
+        self.assertEqual(verdict, "tampered")
 
     def test_write_and_load_round_trip(self):
         path = self.write(self.custom, "delta")

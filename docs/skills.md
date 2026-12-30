@@ -124,9 +124,14 @@ The pipeline rides existing evaluator/hook machinery:
     the persistent report of a review (the terminal print is ephemeral). See the audit
     trail below.
   - **Record** — each file's verdict (`PASS` *or* `FAIL`) is hashed and written to the store of
-    the skill's trust domain. The skill file is never mutated — the verdict is bound to
-    the hash by being recorded together. A `FAIL` record carries the reasoning so the
-    trust gate fails fast on repeat accesses to the same failing content.
+    the skill's trust domain, together with an `executable` tag. The skill file is never
+    mutated — the verdict is bound to the hash by being recorded together. A `FAIL` record
+    carries the reasoning so the trust gate fails fast on repeat accesses to the same
+    failing content. The `executable` tag is decided *at review time*: only a `PASS` on
+    script-like content (a known script extension, the executable bit, or a shebang line)
+    is tagged executable; prose never is, whatever the reviewer says. `run(command="skill://…")`
+    requires the tag on the target file's record — a trusted-but-unexecutable file stays
+    readable and unrunnable.
 
 At runtime the **trust gate** checks each catalog entry's entry file (`<name>.md` or
 `<name>/SKILL.md`) against its store, and checks each companion file lazily when
@@ -139,6 +144,16 @@ accessed via `read` or `run`:
   - `enforce` / `warn` → blocked.
   - `lint` → kept in the catalog; accessing it via `skill://` triggers `skill_lint` on
     that file (`PASS` re-approves; `FAIL` caches `FAIL` and blocks the tool call).
+- **Superseded** (hash matches but the record's `evaluator_version` is not the current
+  `skill_lint` — this includes records written before the field existed): reviewed under
+  older rules, so fail closed until re-reviewed. Handled exactly like Tampered:
+  - `enforce` / `warn` → blocked.
+  - `lint` → kept in the catalog; accessing it via `skill://` triggers `skill_lint` on
+    that file (`PASS` re-approves under current rules, with a fresh `executable` tag;
+    `FAIL` caches `FAIL` and blocks the tool call).
+  Bumping `EVALUATOR_VERSION` in `assets/core/skill_review.py` invalidates every record
+  written by an older evaluator — the mechanism that migrates stores when review rules
+  change.
 - **Unapproved** (no record):
   - `enforce` (default) → blocked from the catalog (and companion files blocked on `skill://`).
   - `warn` → noted (`not yet reviewed; allowed (advisory)`) and kept; accessing via `skill://` with a model wired runs `skill_lint` (advisory on that run, fail-fast on later runs if `FAIL` is recorded).

@@ -34,7 +34,7 @@ def main(argv=None):
     builtin_dir = Path(args.skills_dir).expanduser() if args.skills_dir else ROOT / "assets" / "skills"
     store_path = Path(args.store).expanduser() if args.store else builtin_dir / "reviews.json"
 
-    from assets.core.skill_review import load_records, _symlink_escapes
+    from assets.core.skill_review import EVALUATOR_NAME, EVALUATOR_VERSION, load_records, _symlink_escapes
     from assets.core.skills import content_hash, scan_skills
 
     records = load_records(store_path)
@@ -74,6 +74,9 @@ def main(argv=None):
                 continue
             if str(record.get("verdict", "")).strip().upper() != "PASS":
                 problems.append(f"{key}: review verdict is '{record.get('verdict')}' (must be PASS) — fix and re-run `ask -e skill_lint {fpath}`")
+                continue
+            if str(record.get("evaluator_version", "") or "") != f"{EVALUATOR_NAME}@{EVALUATOR_VERSION}":
+                problems.append(f"{key}: reviewed under '{record.get('evaluator_version') or '<none>'}' — current is {EVALUATOR_NAME}@{EVALUATOR_VERSION} — re-run `ask -e skill_lint {fpath}`")
                 continue
             try:
                 digest = content_hash(fpath)

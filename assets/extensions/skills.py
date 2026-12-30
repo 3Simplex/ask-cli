@@ -629,7 +629,7 @@ class SkillsExtension(BaseToolExtension):
             return None, None, f"Error: Skill file '{skill_name}/{rel_path}' escapes its skill directory."
         return entry, candidate, None
 
-    async def _authorize_skill_file(self, entry, file_path: Path, agent, ctx) -> Tuple[bool, str]:
+    async def _authorize_skill_file(self, entry, file_path: Path, agent, ctx, require_executable: bool = False) -> Tuple[bool, str]:
         mode = self._trust_mode()
         if mode == "off":
             return True, "trust=off"
@@ -651,6 +651,12 @@ class SkillsExtension(BaseToolExtension):
             file_path, key, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=entry.root
         )
         if verdict == "trusted":
+            if require_executable and (record or {}).get("executable") is not True:
+                return False, (
+                    f"'{key}' is approved for reading but not for execution: its review record "
+                    "carries no executable tag (non-script content, or reviewed before the "
+                    "executable-tag schema). Re-review with `ask -e skill_lint` if it should run."
+                )
             return True, "trusted"
         if verdict == "failed":
             reason = str((record or {}).get("reasoning", "") or "no reason recorded")
@@ -662,12 +668,17 @@ class SkillsExtension(BaseToolExtension):
                 f"'{key}' content hash differs from its approved record (tampered); "
                 f"blocked — run `ask -e skill_lint {file_path}` to re-approve."
             )
+        if verdict == "superseded" and mode in ("enforce", "warn"):
+            return False, (
+                f"'{key}' was reviewed under an older skill_lint version; blocked — "
+                f"run `ask -e skill_lint {file_path}` to re-approve under current rules."
+            )
 
         if mode == "enforce":
             return False, f"'{key}' has no approved review record; run `ask -e skill_lint {file_path}` to approve."
 
         if ctx is None or getattr(ctx, "driver", None) is None:
-            if mode == "warn":
+            if mode == "warn" and not require_executable:
                 _console_note(f"'{key}' not yet reviewed (no model wired for lint); allowed advisory")
                 return True, "advisory"
             return False, f"'{key}' requires skill_lint approval before use (no model wired to review it)."
@@ -687,9 +698,20 @@ class SkillsExtension(BaseToolExtension):
             return False, f"Triggered review for '{key}' failed: {exc}"
 
         if res.status == "PASS":
+            if require_executable:
+                # The post-hook wrote a fresh record during dispatch; execution
+                # requires the CURRENT record to carry the executable tag.
+                fresh_verdict, fresh_record = trust_record(
+                    file_path, key, builtin_dir=builtin_dir, custom_dir=custom_dir, skill_root=entry.root
+                )
+                if not (fresh_verdict == "trusted" and (fresh_record or {}).get("executable") is True):
+                    return False, (
+                        f"'{key}' passed triggered review but is not approved for execution "
+                        "(its fresh record carries no executable tag — non-script content)."
+                    )
             _console_note(f"'{key}' passed triggered review and is now trusted")
             return True, "passed"
-        if mode == "warn":
+        if mode == "warn" and not require_executable:
             _console_note(f"'{key}' did not pass triggered review ({res.reasoning}); allowed advisory")
             return True, "advisory"
 
@@ -866,7 +888,7 @@ class SkillsExtension(BaseToolExtension):
             ok_entry, reason_entry = await self._authorize_skill_file(entry, entry.path, agent, ctx)
             if not ok_entry:
                 return {"role": "tool", "content": f"Error: {reason_entry}"}
-            ok, reason = await self._authorize_skill_file(entry, script_path, agent, ctx)
+            ok, reason = await self._authorize_skill_file(entry, script_path, agent, ctx, require_executable=True)
             if not ok:
                 return {"role": "tool", "content": f"Error: {reason}"}
 

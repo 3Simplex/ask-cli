@@ -455,6 +455,49 @@ class CatalogGateIntegrationTests(TrustFixture):
         self.assertIn("tampered", out)
         self.assertIn("triggered `skill_lint`", out)
 
+    def _approve_legacy(self, path, name):
+        """Write a pre-v2 record: hash matches, no evaluator_version field."""
+        from assets.core.skill_review import content_hash, resolve_store, write_record
+        store = resolve_store(path, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, name, {"hash": content_hash(path), "verdict": "PASS"})
+
+    def test_superseded_blocks_in_enforce_and_warn(self):
+        path = self.write_skill("alpha")
+        self._approve_legacy(path, "alpha")
+        for mode in ("warn", "enforce"):
+            with self.subTest(mode=mode):
+                agent = self._agent(trust=mode)
+                out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+                self.assertNotIn("`alpha`", out)
+        # explicit gate-level check with notes
+        kept, notes = apply_trust_gate(
+            _scan(self.builtin, self.custom).skills,
+            mode="enforce", builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        self.assertEqual(kept, [])
+        self.assertTrue(any("older skill_lint version" in n and "blocked" in n for n in notes), notes)
+
+    def test_lint_keeps_superseded_pending_trigger(self):
+        path = self.write_skill("alpha")
+        self._approve_legacy(path, "alpha")
+        agent = self._agent(trust="lint")
+        out = self._ext(agent).prompt_instructions(agent, {}, ["read"], interactive=True)
+        self.assertIn("`alpha`", out)
+        self.assertIn("older skill_lint version", out)
+        self.assertIn("triggered `skill_lint`", out)
+
+    def test_superseded_blocks_companion_via_skill_uri_in_enforce(self):
+        # Entry file is CURRENT (in catalog); only the companion record is
+        # pre-v2. The lazy companion check must block it as superseded.
+        d = self.write_folder_skill("gamma")
+        self.approve(d / "SKILL.md")
+        self._approve_legacy(d / "references" / "r.md", "gamma/references/r.md")
+        agent = self._agent(trust="enforce")
+        agent.ctx.driver = object()
+        res = self._read_skill(agent, "skill://gamma/references/r.md")
+        self.assertTrue(res["content"].startswith("Error:"), res["content"])
+        self.assertIn("older skill_lint version", res["content"])
+
     def _fake_lint(self, monkey_status):
         """Stub assets.core.eval_runner.dispatch_evaluator with a canned verdict."""
         import assets.core.eval_runner as er

@@ -26,7 +26,7 @@ from . import skills
 from .skills import content_hash, parse_frontmatter
 
 EVALUATOR_NAME = "skill_lint"
-EVALUATOR_VERSION = "1.0.0"
+EVALUATOR_VERSION = "2.0.0"
 STORE_FILENAME = "reviews.json"
 
 # Trust-gate policies (see docs/skills.md). "enforce" blocks skills with no approved
@@ -40,6 +40,30 @@ STORE_FILENAME = "reviews.json"
 # stored reasoning (fail fast — no re-review while the hash matches).
 TRUST_MODES = ("enforce", "warn", "lint", "off")
 DEFAULT_TRUST_MODE = "enforce"
+
+
+_SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".py"})
+
+
+def is_script_like(path) -> bool:
+    """Structural classifier behind the review-time `executable` tag.
+
+    NOT a permission list: True only means the file is shaped like an
+    executable (known script extension, executable bit, or a shebang line),
+    so it can still need a PASS safety review to earn the tag. False means
+    the file can never be tagged executable — prose and docs stay
+    read-only no matter what review says.
+    """
+    p = Path(path)
+    try:
+        if p.suffix.lower() in _SCRIPT_SUFFIXES:
+            return True
+        if p.is_file() and os.access(p, os.X_OK):
+            return True
+        with open(p, "r", encoding="utf-8", errors="replace") as f:
+            return f.readline().startswith("#!")
+    except OSError:
+        return False
 
 
 def entry_file(path) -> Path:
@@ -335,7 +359,7 @@ def prune_stale_records(store_path, builtin_dir=None, custom_dir=None) -> List[s
 def make_record(skill_path, verdict: str = "PASS", reasoning: str = "", skill_root=None) -> Tuple[str, dict]:
     """Build the review record for a skill file. Returns (record_key, record).
 
-    Record fields: hash, verdict, evaluator_version,
+    Record fields: hash, verdict, executable, evaluator_version,
     reviewed_at, author, version (+ reasoning on a FAIL verdict). The skill
     file is only READ — never mutated — so hashing and authoring are
     decoupled. A FAIL record binds the verdict reasoning to the content hash
@@ -359,6 +383,11 @@ def make_record(skill_path, verdict: str = "PASS", reasoning: str = "", skill_ro
     record = {
         "hash": digest,
         "verdict": verdict,
+        # Executability is decided AT REVIEW TIME and bound to the content
+        # hash like the verdict itself: a PASS on script-like content only.
+        # run() requires this tag on the target file's record; a trusted
+        # PASS on prose never grants execution.
+        "executable": str(verdict).strip().upper() == "PASS" and is_script_like(p),
         "evaluator_version": f"{EVALUATOR_NAME}@{EVALUATOR_VERSION}",
         "reviewed_at": datetime.now(timezone.utc).isoformat(),
         "author": author,
@@ -379,6 +408,10 @@ def trust_record(skill_path, skill_name=None, builtin_dir=None, custom_dir=None,
                      gate fails fast with it instead of re-reviewing).
       "tampered"   — a record exists but its hash no longer matches (the content
                      changed after the review — the bundled-skill tamper check).
+      "superseded" — the hash matches but the record's evaluator_version is not
+                     the current skill_lint@VERSION (includes records with no
+                     version field): reviewed under older rules, fail closed
+                     until re-reviewed. Mirrors "tampered" in every trust mode.
       "unapproved" — no record for this skill in its store.
       "unreadable" — the content cannot be hashed (missing/unreadable file).
     """
@@ -394,6 +427,9 @@ def trust_record(skill_path, skill_name=None, builtin_dir=None, custom_dir=None,
     if not isinstance(record, dict):
         return "unapproved", None
     if record.get("hash") == digest:
+        current_version = f"{EVALUATOR_NAME}@{EVALUATOR_VERSION}"
+        if str(record.get("evaluator_version", "") or "") != current_version:
+            return "superseded", record
         verdict = str(record.get("verdict", "PASS")).strip().upper()
         return ("trusted" if verdict == "PASS" else "failed"), record
     return "tampered", record
@@ -480,6 +516,13 @@ def apply_trust_gate(entries, mode=DEFAULT_TRUST_MODE, builtin_dir=None, custom_
                 kept.append(skill)
             else:
                 notes.append(f"[trust] '{skill.name}' content hash differs from its approved record (tampered); blocked")
+        elif verdict == "superseded":
+            if mode == "lint":
+                notes.append(f"[trust] '{skill.name}' was reviewed under an older skill_lint version; allowed pending triggered `skill_lint` (a PASS re-approves it under current rules, a FAIL drops it on declare)")
+                skill.trust_status = "superseded"
+                kept.append(skill)
+            else:
+                notes.append(f"[trust] '{skill.name}' was reviewed under an older skill_lint version; blocked — run `ask -e skill_lint {entry}` to re-review under current rules")
         elif verdict == "unreadable":
             notes.append(f"[trust] '{skill.name}' content is unreadable; blocked")
         else:  # unapproved

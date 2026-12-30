@@ -268,6 +268,126 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         self.assertIn(" -B ", seen_cmds[0])
         self.assertFalse((d / "scripts" / "__pycache__").exists())
 
+    def test_prose_in_scripts_dir_is_not_executable(self):
+        # Executability is content-classified at review time: a prose file
+        # (no shebang, no exec bit, non-script extension) inside scripts/
+        # earns no executable tag, and run() refuses it even with a PASS.
+        d = self.builtin / "proscript"
+        (d / "scripts").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file("proscript"))
+        notes = d / "scripts" / "notes.md"
+        notes.write_text("# Just notes\nNothing executable about this file.\n")
+        self.approve(d / "SKILL.md")
+        self.approve(notes)
+
+        agent = self.make_agent(state_name="s2")
+        res = self.run_tool(agent, "run", {"command": "skill://proscript/scripts/notes.md"})
+        self.assertTrue(res["content"].startswith("Error:"), res["content"])
+        self.assertIn("approved for reading but not for execution", res["content"])
+
+        # The same file remains READABLE — the tag gates execution, not access.
+        res_read = self.run_tool(agent, "read", {"target": "skill://proscript/scripts/notes.md"})
+        self.assertIn("Just notes", res_read["content"])
+
+    def test_pre_v2_record_blocks_script_execution_fail_closed(self):
+        # Legacy record (hash matches, no evaluator_version): the script is
+        # superseded, and in the default enforce mode run() refuses it.
+        d = self.custom / "legacyrunner"
+        (d / "scripts").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file("legacyrunner"))
+        script = d / "scripts" / "helper.sh"
+        script.write_text("#!/bin/sh\necho ok\n")
+        self.approve(d / "SKILL.md")
+        from assets.core.skill_review import content_hash, resolve_store, write_record
+        key = "legacyrunner/scripts/helper.sh"
+        store = resolve_store(script, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, key, {"hash": content_hash(script), "verdict": "PASS"})
+
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        launched = []
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        async def _fake_shell(cmd, **kw):
+            launched.append(cmd)
+            class _P:
+                async def communicate(self):
+                    return b"OK\n", b""
+            return _P()
+        orig_subproc = asyncio.create_subprocess_shell
+        run_mod.dispatch_evaluator = _pass_eval
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+        agent = self.make_agent(state_name="s2")
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+        async def _prompt_yes(msg):
+            return "y"
+        agent.ctx.async_prompt_user = _prompt_yes
+
+        res = self.run_tool(agent, "run", {"command": "skill://legacyrunner/scripts/helper.sh"})
+        self.assertTrue(res["content"].startswith("Error:"), res["content"])
+        self.assertIn("older skill_lint version", res["content"])
+        self.assertEqual(launched, [])  # never reached the shell
+
+    def test_lint_mode_re_reviews_legacy_script_and_runs_tagged_result(self):
+        # lint mode: the superseded record stays accessible, and the
+        # triggered review re-approves under current rules. Simulate the
+        # real pipeline (stub PASS + hook-written tagged record) and confirm
+        # the script then RUNS.
+        d = self.custom / "relinted"
+        (d / "scripts").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file("relinted"))
+        script = d / "scripts" / "helper.sh"
+        script.write_text("#!/bin/sh\necho ok\n")
+        self.approve(d / "SKILL.md")
+        from assets.core.skill_review import (
+            EVALUATOR_NAME, EVALUATOR_VERSION, content_hash, resolve_store, write_record,
+        )
+        key = "relinted/scripts/helper.sh"
+        store = resolve_store(script, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, key, {"hash": content_hash(script), "verdict": "PASS"})
+
+        import assets.core.eval_runner as er
+        import assets.tools.run as run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        orig_er_disp = er.dispatch_evaluator
+        launched = []
+        async def _stub_lint(ctx, name, data, agent=None, internal_msgs=None):
+            # Mimic skill_lint PASS + skill_hash post-hook: write a fresh
+            # current-version record with the executable tag.
+            n, rec = make_record(script)
+            write_record(store, n, rec)
+            return type("_R", (), {"status": "PASS", "passed": True, "reasoning": "ok",
+                                   "metadata": {}})()
+        async def _fake_shell(cmd, **kw):
+            launched.append(cmd)
+            class _P:
+                async def communicate(self):
+                    return b"OK\n", b""
+            return _P()
+        run_mod.dispatch_evaluator = _stub_lint
+        er.dispatch_evaluator = _stub_lint
+        orig_subproc = asyncio.create_subprocess_shell
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, er, "dispatch_evaluator", orig_er_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+        agent = self.make_agent(state_name="s2", skills_config={"trust": "lint"})
+        agent.ctx.config["auto_approve_default"] = True
+        agent.ctx.ui_lock = asyncio.Lock()
+        agent.ctx.driver = object()  # a model must be wired for triggered review
+        async def _prompt_yes(msg):
+            return "y"
+        agent.ctx.async_prompt_user = _prompt_yes
+
+        res = self.run_tool(agent, "run", {"command": "skill://relinted/scripts/helper.sh"})
+        self.assertIn("OK", res["content"], res["content"])
+        self.assertEqual(len(launched), 1)
+
     def test_sandbox_custom_skill_prompts_once_and_binds_or_honors_option(self):
         # Force masked-root detection: the bind flow must be exercised regardless
         # of where tempfile places the fixture (/tmp locally, /build/... in the
