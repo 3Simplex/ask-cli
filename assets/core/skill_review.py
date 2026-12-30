@@ -53,6 +53,11 @@ def is_script_like(path) -> bool:
     so it can still need a PASS safety review to earn the tag. False means
     the file can never be tagged executable — prose and docs stay
     read-only no matter what review says.
+
+    Permission bits are an INPUT to classification only: the tag freezes at
+    review time, bound to the content hash like the verdict. chmod -x after
+    a tagged review does not clear the tag, and chmod +x on an untagged doc
+    does not earn one — the record (and its safety review) is what decided.
     """
     p = Path(path)
     try:
@@ -60,8 +65,8 @@ def is_script_like(path) -> bool:
             return True
         if p.is_file() and os.access(p, os.X_OK):
             return True
-        with open(p, "r", encoding="utf-8", errors="replace") as f:
-            return f.readline().startswith("#!")
+        with open(p, "rb") as f:  # binary: never decode a huge single-line file for 2 bytes
+            return f.read(2) == b"#!"
     except OSError:
         return False
 

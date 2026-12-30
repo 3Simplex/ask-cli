@@ -343,9 +343,7 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         script = d / "scripts" / "helper.sh"
         script.write_text("#!/bin/sh\necho ok\n")
         self.approve(d / "SKILL.md")
-        from assets.core.skill_review import (
-            EVALUATOR_NAME, EVALUATOR_VERSION, content_hash, resolve_store, write_record,
-        )
+        from assets.core.skill_review import content_hash, resolve_store, write_record
         key = "relinted/scripts/helper.sh"
         store = resolve_store(script, builtin_dir=self.builtin, custom_dir=self.custom)
         write_record(store, key, {"hash": content_hash(script), "verdict": "PASS"})

@@ -394,8 +394,13 @@ class ExecutableTagTests(ReviewFixture):
         self.assertEqual(verdict, "superseded")
 
     def test_current_version_record_is_trusted_not_superseded(self):
+        # No hardcoded version pin here on purpose: a test asserting
+        # EVALUATOR_VERSION == "<literal>" would break on the next legitimate
+        # bump — which is the whole point of the superseded mechanism. That a
+        # record written by current code is trusted (not superseded) is
+        # proven by construction: make_record stamps the current version, and
+        # RecordShapeTests pins the field format.
         path = self.write(self.custom, "current")
-        self.assertIn(EVALUATOR_VERSION, "2.0.0")  # v2 line: this suite's records are current
         name, record = make_record(path)
         store = resolve_store(path, builtin_dir=self.builtin, custom_dir=self.custom)
         write_record(store, name, record)
