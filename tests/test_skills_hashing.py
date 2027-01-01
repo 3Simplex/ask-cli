@@ -52,6 +52,11 @@ class ShebangNormalizationTests(unittest.TestCase):
         b = self._write("b.sh", b"#!/nix/store/00000000000000000000000000000000-bash/bin/bash\nset -euo pipefail\necho hello\n")
         self.assertEqual(content_hash(a), content_hash(b))
 
+    def test_nix_env_shebang_rewrite_hashes_identically(self):
+        a = self._write("a_env.sh", b"#!/usr/bin/env bash\necho hello\n")
+        b = self._write("b_env.sh", b"#!/nix/store/00000000000000000000000000000000-coreutils/bin/env bash\necho hello\n")
+        self.assertEqual(content_hash(a), content_hash(b))
+
     def test_interpreter_swap_still_changes_the_hash(self):
         a = self._write("a.sh", b"#!/usr/bin/env bash\necho hello\n")
         b = self._write("b.sh", b"#!/bin/sh\necho hello\n")

@@ -6,6 +6,7 @@ All fixtures are hermetic temp directories; nothing reads real assets/skills or 
 import asyncio
 import json
 import os
+import shlex
 import tempfile
 import unittest
 from pathlib import Path
@@ -170,13 +171,13 @@ class SkillDispatchMatrixTests(BodyFixtureMixin):
         self.assertIn("DISPATCH_OK", res["content"])
         # which() resolved 'bash' to an absolute path at dispatch (invariant:
         # resolution happens here, never in the review path)
-        self.assertEqual(os.path.basename(self.launched[0].split()[0]), "bash")
+        self.assertEqual(os.path.basename(shlex.split(self.launched[0])[0]), "bash")
 
     def test_sh_shebang_on_py_extension_runs_under_sh(self):
         self._script_skill("shpy", "helper.py", b"#!/bin/sh\necho sh\n")
         res = self.run_script("shpy", "helper.py")
         self.assertIn("DISPATCH_OK", res["content"])
-        self.assertEqual(os.path.basename(self.launched[0].split()[0]), "sh")
+        self.assertEqual(os.path.basename(shlex.split(self.launched[0])[0]), "sh")
         self.assertNotIn("PYTHONDONTWRITEBYTECODE", self.launched[0])
 
     def test_extensionless_python_shebang_gets_sys_executable_and_env_guard(self):
@@ -199,7 +200,7 @@ class SkillDispatchMatrixTests(BodyFixtureMixin):
     def test_sh_shebang_has_no_python_env_guard(self):
         self._script_skill("shsk", "helper.sh", b"#!/bin/sh\necho ok\n")
         self.run_script("shsk", "helper.sh")
-        self.assertEqual(os.path.basename(self.launched[0].split()[0]), "sh")
+        self.assertEqual(os.path.basename(shlex.split(self.launched[0])[0]), "sh")
         self.assertNotIn("PYTHONDONTWRITEBYTECODE", self.launched[0])
 
     def test_stale_executable_record_on_undispatchable_content_fails_closed(self):

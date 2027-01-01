@@ -370,7 +370,7 @@ def _normalize_shebang(data: bytes) -> bytes:
     if not tokens:
         return _SHEBANG_INTERPRETER_PLACEHOLDER + body
     # env form: interpreter is the first argument; direct form: the path.
-    if tokens[0] in (b"/usr/bin/env", b"env"):
+    if tokens[0].rsplit(b"/", 1)[-1] == b"env":
         interp = tokens[1] if len(tokens) > 1 else b""
         args = tokens[2:]
     else:

@@ -48,10 +48,11 @@ def _parse_shebang(line1: bytes):
 
     kind in {"PYTHON", "SH", "BASH", "UNSUPPORTED", "MALFORMED"} — ALWAYS a
     2-tuple so callers can unpack safely. The ARITY check is strict: exactly
-    1 token, or 2 tokens with basename(parts[0])=="env" — that env match is
-    BROADER than _normalize_shebang in skills.py (which accepts only the two
-    literal forms; it need not resolve the wrapper identity for hashing,
-    dispatch does). Flags (`sh -e`, `env -S ...`) and an empty or absent
+    1 token, or 2 tokens with basename(parts[0])=="env" — the same env-form
+    rule _normalize_shebang in skills.py uses for hashing, so hash identity
+    and dispatch identity agree on every spelling of the env wrapper,
+    including nix-rewritten paths. Flags (`sh -e`, `env -S ...`) and an
+    empty or absent
     interpreter -> MALFORMED. The truncation guard inspects the RAW
     bytes BEFORE decode/strip (strip() would delete the very newline the
     guard checks for).

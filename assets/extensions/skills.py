@@ -908,7 +908,7 @@ class SkillsExtension(BaseToolExtension):
                     "(malformed/unsupported shebang, or unknown type with no exec bit)."
                 )}
             prefix, uses_python = plan
-            if prefix and prefix[0] is not sys.executable:
+            if prefix and prefix[0] != sys.executable:
                 # Runtime-only availability check: the planner and the review
                 # path NEVER consult PATH (records stay machine-independent).
                 resolved = shutil.which(prefix[0])

@@ -52,6 +52,7 @@ pkgs.stdenv.mkDerivation {
         pkgs.bubblewrap   # For the sandboxed 'run' tool
         pkgs.coreutils    # For cut, tr, groups (identity prompt)
         pkgs.gnugrep      # For grep (identity prompt)
+        pkgs.bash         # Skill script dispatch (sh/bash) and the sandbox's sh -c wrapper
       ]}
 
     # 5. Wrap oobe (only needs python + assets path, no shell tools)
