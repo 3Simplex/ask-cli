@@ -711,6 +711,26 @@ class FolderSkillReviewTests(ReviewFixture):
         self.assertEqual(records["folder-bad/SKILL.md"]["verdict"], "PASS")
         self.assertEqual(records["folder-bad/scripts/run.sh"]["verdict"], "FAIL")
 
+    def test_custom_folder_with_escaping_symlink_is_substance_reviewed_not_containment_failed(self):
+        # Custom-domain skills keep full symlink flexibility (docs/skills.md):
+        # the reviewer judges SUBSTANCE only. Containment for SHIPPED skills is
+        # enforced by the trust gate (non-sticky) and check_skills.py at build
+        # time. Previously this configuration hard-FAILed with a verdict bound
+        # to SKILL.md's hash, poisoning the user store for a documented-legal
+        # setup.
+        d = self._write_folder("folder-external-ref")
+        outside = self.root / "outside-target.md"
+        outside.write_text("External but small.\n")
+        (d / "references" / "escape.md").symlink_to(outside)
+        ctx = self.make_ctx()
+        result, calls = self.review(ctx, d, passed=True)
+        self.assertEqual(result.status, "PASS")
+        self.assertTrue(calls, "reviewer must judge substance, not reject on structure")
+        self.assertNotIn("symlink", (result.reasoning or "").lower())
+        records = load_records(self.user_store())
+        self.assertEqual({r["verdict"] for r in records.values()}, {"PASS"})
+        self.assertIn("folder-external-ref/references/escape.md", records)
+
     def test_binary_companion_file_fails_without_llm_call(self):
         d = self._write_folder("folder-bin")
         (d / "references" / "blob.bin").write_bytes(b"\xff\xfe\x00\x01")

@@ -17,7 +17,7 @@ from pathlib import Path
 
 from assets.core.registry import ask_evaluator, EvalResult
 from assets.core.eval_runner import llm_eval_call
-from assets.core.skill_review import _symlink_escapes, record_key
+from assets.core.skill_review import record_key
 from assets.core.skills import SKILL_EOF_MARKER
 
 _MAX_CONTENT_CHARS = 8000
@@ -132,8 +132,12 @@ async def _review_folder(ctx, folder: Path, config: dict) -> EvalResult:
     entry = folder / "SKILL.md"
     if not entry.is_file():
         return EvalResult(status="FAIL", reasoning=f"Skill folder '{folder}' missing SKILL.md.")
-    if _symlink_escapes(folder, folder):
-        return EvalResult(status="FAIL", reasoning=f"Skill folder '{folder.name}' contains an escaping or broken symlink.")
+    # Containment is NOT enforced here: it is structure, not substance.
+    # Shipped-skill self-containment is enforced by the trust gate
+    # (apply_trust_gate, pre-verdict, non-sticky) and by check_skills.py
+    # at build time; the skill:// access boundary re-checks resolved
+    # containment at access time. A sticky FAIL recorded here would bind
+    # to SKILL.md's hash and outlive the symlink fix.
 
     verdicts = []
     entry_res = await _review_entry_file(ctx, entry, config)
