@@ -442,7 +442,7 @@ class SkillsExtension(BaseToolExtension):
                 desc += " (`run` is skills-only in this state)"
             usage_parts.append(desc)
         if usage_parts:
-            suffix = "" if (read_mode == "augment" or run_mode == "augment") else ""
+            suffix = ""  # bind: skills_only mode skips the augment override below
             if read_mode == "augment" or run_mode == "augment":
                 suffix = " Plain filesystem `read`/`run` remain normal data/command operations."
             lines.append("  Usage: " + "; ".join(usage_parts) + "." + suffix)
@@ -779,7 +779,12 @@ class SkillsExtension(BaseToolExtension):
             rel_target = file_path.relative_to(entry.root).as_posix() if entry.root else file_path.name
             target_key = entry.name if file_path == entry.path else f"{entry.name}/{rel_target}"
             eff_ttl = agent.ttl_override("read", extension_ttl=self.declaration_ttl) if hasattr(agent, "ttl_override") else self.declaration_ttl
-            ttl_note = f"ttl={eff_ttl} user turn(s)" if eff_ttl is not None else "retained"
+            if eff_ttl is None:
+                ttl_note = "retained"
+            elif eff_ttl == 0:
+                ttl_note = "expired (ttl=0 — not retained)"
+            else:
+                ttl_note = f"ttl={eff_ttl} user turn(s)"
             try:
                 cur_hash = content_hash(file_path)
             except Exception:
@@ -799,7 +804,9 @@ class SkillsExtension(BaseToolExtension):
                         stale["expired"] = True
                 _console_note(f"refreshed '{target_key}' ({ttl_note})")
                 label = f"ACTIVE SKILL: {entry.name}" if file_path == entry.path else f"ACTIVE REFERENCE: {target_key}"
-                return {"role": "tool", "content": f"=== {label} (already in context — TTL reset to {ttl_note}) ===", "_extension_ttl": 1}
+                refresh_verb = "TTL reset to" if eff_ttl not in (0, None) else ""
+                phrase = f"{refresh_verb} {ttl_note}".strip()
+                return {"role": "tool", "content": f"=== {label} (already in context — {phrase}) ===", "_extension_ttl": 1}
 
             for stale in live_blocks:
                 stale["expired"] = True

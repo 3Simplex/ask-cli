@@ -397,8 +397,6 @@ class SkillToolExecutionTests(BodyFixtureMixin):
         agent = self.make_agent(state_name="s2")
 
         seen_cmds = []
-        import assets.extensions as _ext_pkg
-        orig_wrap = None
         import assets.tools.run as run_mod
         orig_disp = run_mod.dispatch_evaluator
         async def _pass_eval(ctx, name, data, *a, **kw):

@@ -53,7 +53,7 @@ def _tick_blocks(internal_msgs: Optional[List[Dict[str, Any]]], current_state: s
         for b in m.get("blocks") or []:
             if b.get("expired"):
                 continue
-            if (b.get("ttl_unit") is not None) != (unit == "user_turn"):
+            if (unit == "user_turn") != (b.get("ttl_unit") == "user_turn"):
                 continue
             rem = b.get("remaining_turns")
             if rem is None:
