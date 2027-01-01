@@ -118,9 +118,14 @@ def _symlink_escapes(root, target_path, domain_root=None) -> bool:
     Developer-shipped skills must be self-contained (docs/skills.md): a symlink
     pointing outside the skill folder binds the approval to content that lives
     outside the approved unit — that is rejected by the trust gate. For folder
-    skills, every entry under the root is checked (references/, scripts/, and
-    nested paths included). Top-level symlinks are checked against domain_root
-    when provided, and broken symlinks are always rejected.
+    skills, every entry under the root is scanned (references/, scripts/, and
+    nested paths included), so escaping symlinks at any depth are caught.
+
+    Containment semantics: a broken link UNDER the folder root is inert, not
+    rejected — its resolved path stays inside the root, and any read/hash of
+    it fails ("unreadable" at access time). Only a TOP-LEVEL broken target
+    (the target itself dangling) is rejected here, plus any top-level symlink
+    checked against domain_root when provided.
     """
     resolved_root = Path(root).resolve()
     resolved_domain = Path(domain_root).resolve() if domain_root is not None else None
@@ -145,6 +150,20 @@ def _symlink_escapes(root, target_path, domain_root=None) -> bool:
         if child.is_symlink() and _escapes(child, resolved_root):
             return True
     return False
+
+
+def _contained_within(root, path) -> bool:
+    """True iff path resolves inside root; fail closed on resolve errors.
+
+    Outcome test (not mechanism): a symlinked INTERMEDIATE directory is
+    caught because the resolved path leaves root, which per-final-component
+    is_symlink() checks miss. An unresolvable path or symlink loop cannot
+    be shown contained and fails closed.
+    """
+    try:
+        return Path(path).resolve().is_relative_to(Path(root).resolve())
+    except (OSError, RuntimeError):
+        return False
 
 
 def _structural_developer_base(path: Path) -> Optional[Path]:

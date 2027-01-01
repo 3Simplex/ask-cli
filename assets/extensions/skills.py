@@ -28,8 +28,8 @@ from assets.core.skill_review import (
     DEFAULT_TRUST_MODE,
     STORE_FILENAME,
     TRUST_MODES,
+    _contained_within,
     _resolve_developer_base,
-    _symlink_escapes,
     apply_trust_gate,
     prune_stale_records,
     record_key,
@@ -625,7 +625,7 @@ class SkillsExtension(BaseToolExtension):
         if not candidate.exists() or not candidate.is_file():
             return None, None, f"Error: Skill file '{skill_name}/{rel_path}' does not exist."
         builtin_dir = self._builtin_dir()
-        if _resolve_developer_base(entry.root, builtin_dir) is not None and _symlink_escapes(entry.root, candidate):
+        if _resolve_developer_base(entry.root, builtin_dir) is not None and not _contained_within(entry.root, candidate):
             return None, None, f"Error: Skill file '{skill_name}/{rel_path}' escapes its skill directory."
         return entry, candidate, None
 

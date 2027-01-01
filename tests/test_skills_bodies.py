@@ -115,6 +115,39 @@ class BodyFixtureMixin(unittest.TestCase):
         ))
 
 
+class SkillBackstopContainmentTests(BodyFixtureMixin):
+    """The skill:// access backstop (site 3) with the trust gate disabled.
+
+    _resolve_skill_target's containment check is domain-gated (developer
+    domain only) and MODE-INDEPENDENT: it is the only containment
+    enforcement when the gate fails open or trust="off". These tests pin
+    both the dev-domain block and the custom-domain allowance.
+    """
+
+    def _folder_with_symlinked_dir(self, name, where):
+        d = where / name
+        (d / "references").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file(name))
+        outside = self.root / f"{name}-outside"
+        outside.mkdir()
+        (outside / "secret.md").write_text("OUTSIDE-SECRET-CONTENT")
+        (d / "references" / "evil_dir").symlink_to(outside)
+        return d
+
+    def test_dev_domain_file_via_symlinked_dir_is_blocked_at_trust_off(self):
+        d = self._folder_with_symlinked_dir("devbackstop", self.builtin)
+        agent = self.make_agent(skills_config={"trust": "off"})
+        res = self.run_tool(agent, "read", {"target": "skill://devbackstop/references/evil_dir/secret.md"})
+        self.assertIn("escapes its skill directory", res["content"])
+
+    def test_custom_domain_file_via_symlinked_dir_is_allowed_at_trust_off(self):
+        d = self._folder_with_symlinked_dir("custbackstop", self.custom)
+        agent = self.make_agent(skills_config={"trust": "off"})
+        res = self.run_tool(agent, "read", {"target": "skill://custbackstop/references/evil_dir/secret.md"})
+        self.assertNotIn("Error:", res["content"])
+        self.assertIn("OUTSIDE-SECRET-CONTENT", res["content"])
+
+
 class SkillToolExecutionTests(BodyFixtureMixin):
     def test_read_skill_entry_strips_frontmatter_and_expires_after_user_turns(self):
         p = self.write_skill("alpha", body="ALPHA-LOADED-BODY")

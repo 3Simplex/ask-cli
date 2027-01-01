@@ -143,6 +143,69 @@ class ReviewFixture(unittest.TestCase):
         return self.custom / "reviews.json"
 
 
+class ContainedWithinTests(unittest.TestCase):
+    """Outcome-containment helper behind the skill:// access backstop.
+
+    _contained_within tests the RESOLVED outcome (does the path land inside
+    root?), not the mechanism (is the final component a symlink?). A regular
+    file inside a symlinked intermediate directory is caught; per-component
+    is_symlink() checks miss it.
+    """
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self._tmp.name)
+        self.addCleanup(self._tmp.cleanup)
+        (self.root / "skill").mkdir()
+
+    def test_regular_file_inside_root_is_contained(self):
+        from assets.core.skill_review import _contained_within
+        f = self.root / "skill" / "references" / "r.md"
+        f.parent.mkdir()
+        f.write_text("ok")
+        self.assertTrue(_contained_within(self.root / "skill", f))
+
+    def test_file_inside_symlinked_intermediate_dir_is_not_contained(self):
+        from assets.core.skill_review import _contained_within
+        outside = self.root / "outside"
+        outside.mkdir()
+        target = outside / "secret.md"
+        target.write_text("secret")
+        (self.root / "skill" / "references").mkdir()
+        (self.root / "skill" / "references" / "evil_dir").symlink_to(outside)
+        # The FILE is a regular file (is_symlink() False) inside a symlinked dir:
+        candidate = self.root / "skill" / "references" / "evil_dir" / "secret.md"
+        self.assertFalse(candidate.is_symlink())
+        self.assertFalse(_contained_within(self.root / "skill", candidate))
+
+    def test_symlink_inside_root_stays_contained(self):
+        from assets.core.skill_review import _contained_within
+        inner = self.root / "skill" / "references" / "r.md"
+        inner.parent.mkdir()
+        inner.write_text("innocent")
+        alias = self.root / "skill" / "references" / "alias.md"
+        alias.symlink_to(inner)
+        self.assertTrue(_contained_within(self.root / "skill", alias))
+
+    def test_broken_link_to_outside_path_fails_closed(self):
+        from assets.core.skill_review import _contained_within
+        missing = self.root / "gone.md"
+        broken = self.root / "skill" / "references" / "broken.md"
+        broken.parent.mkdir()
+        broken.symlink_to(missing)
+        self.assertFalse(_contained_within(self.root / "skill", broken))
+
+    def test_broken_relative_link_inside_root_is_contained_but_inert(self):
+        # Inertness semantics: a broken link UNDER the folder root resolves
+        # INSIDE the root, so containment is satisfied; access fails later
+        # (read/content_hash -> "unreadable"), not at the containment check.
+        from assets.core.skill_review import _contained_within
+        broken = self.root / "skill" / "references" / "broken.md"
+        broken.parent.mkdir()
+        broken.symlink_to(broken.parent / "nope.md")
+        self.assertTrue(_contained_within(self.root / "skill", broken))
+
+
 class RegistrationTests(unittest.TestCase):
     def test_evaluator_registered_with_post_hook(self):
         import assets.evaluators.skill_lint  # noqa: F401

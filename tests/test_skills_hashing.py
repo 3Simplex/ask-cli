@@ -152,6 +152,23 @@ class SymlinkEscapeTests(unittest.TestCase):
         self.assertEqual([s.name for s in kept], ["flexy"])
         self.assertFalse(any("symlink escaping" in n for n in notes), notes)
 
+    def test_broken_relative_link_under_folder_is_not_hard_rejected(self):
+        # Inertness semantics: a broken link UNDER the folder root resolves
+        # INSIDE the root, so the gate does not hard-reject it; any read or
+        # hash of the file fails as "unreadable" at access time instead.
+        d = self._folder_skill(self.builtin, "inertlink")
+        (d / "references" / "broken.md").symlink_to(d / "references" / "nope.md")
+        self._approve(d / "SKILL.md", self.builtin)
+        kept, notes = apply_trust_gate(
+            _scan(self.builtin, self.custom).skills, "enforce",
+            builtin_dir=self.builtin, custom_dir=self.custom,
+        )
+        self.assertEqual([s.name for s in kept], ["inertlink"])
+        self.assertFalse(any("symlink" in n for n in notes), notes)
+        from assets.core.skill_review import trust_record
+        verdict, _rec = trust_record(d / "references" / "broken.md", "inertlink/references/broken.md")
+        self.assertEqual(verdict, "unreadable")
+
     def test_builtin_broken_symlink_is_rejected(self):
         # A dangling symlink resolves outside the root -> cannot stay
         # contained -> rejected for shipped skills.
