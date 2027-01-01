@@ -15,6 +15,7 @@ paths outside the skill folder.
 
 import os
 import shlex
+import shutil
 import sys
 from dataclasses import asdict
 from pathlib import Path
@@ -31,6 +32,7 @@ from assets.core.skill_review import (
     _contained_within,
     _resolve_developer_base,
     apply_trust_gate,
+    plan_interpreter,
     prune_stale_records,
     record_key,
     resolve_store,
@@ -614,7 +616,7 @@ class SkillsExtension(BaseToolExtension):
 
         if not rel_path or rel_path == "SKILL.md":
             if require_folder_file:
-                return None, None, f"Error: Specify a script path under 'skill://{skill_name}/scripts/...'."
+                return None, None, f"Error: Specify a script path (e.g. 'skill://{skill_name}/scripts/<script>')."
             return entry, entry.path, None
 
         rel = Path(rel_path)
@@ -892,14 +894,26 @@ class SkillsExtension(BaseToolExtension):
             if not ok:
                 return {"role": "tool", "content": f"Error: {reason}"}
 
-            if os.access(script_path, os.X_OK):
-                exec_tokens = [str(script_path), *tokens[1:]]
-            elif script_path.suffix == ".py":
-                exec_tokens = [sys.executable, "-B", str(script_path), *tokens[1:]]
-            else:
-                exec_tokens = ["sh", str(script_path), *tokens[1:]]
+            plan = plan_interpreter(script_path)
+            if plan is None:
+                return {"role": "tool", "content": (
+                    f"Error: no supported interpreter for '{script_path.name}' "
+                    "(malformed/unsupported shebang, or unknown type with no exec bit)."
+                )}
+            prefix, uses_python = plan
+            if prefix and prefix[0] is not sys.executable:
+                # Runtime-only availability check: the planner and the review
+                # path NEVER consult PATH (records stay machine-independent).
+                resolved = shutil.which(prefix[0])
+                if resolved is None:
+                    return {"role": "tool", "content": (
+                        f"Error: skill script requires '{prefix[0]}', which is "
+                        "not available on PATH."
+                    )}
+                prefix = [resolved]
+            exec_tokens = [*prefix, str(script_path), *tokens[1:]]
             cmd_body = " ".join(shlex.quote(t) for t in exec_tokens)
-            safe_cmd = f"PYTHONDONTWRITEBYTECODE=1 {cmd_body}" if script_path.suffix == ".py" else cmd_body
+            safe_cmd = f"PYTHONDONTWRITEBYTECODE=1 {cmd_body}" if uses_python else cmd_body
 
             sandbox_binds: List[Tuple[str, str]] = []
             use_sandbox = bool(

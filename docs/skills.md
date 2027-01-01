@@ -128,7 +128,7 @@ The pipeline rides existing evaluator/hook machinery:
     mutated — the verdict is bound to the hash by being recorded together. A `FAIL` record
     carries the reasoning so the trust gate fails fast on repeat accesses to the same
     failing content. The `executable` tag is decided *at review time*: only a `PASS` on
-    script-like content (a known script extension, the executable bit, or a shebang line)
+    script-like content (a known script extension, the executable bit, or a well-formed shebang naming a supported interpreter)
     is tagged executable; prose never is, whatever the reviewer says. `run(command="skill://…")`
     requires the tag on the target file's record — a trusted-but-unexecutable file stays
     readable and unrunnable.

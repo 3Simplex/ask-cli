@@ -420,6 +420,37 @@ class ExecutableTagTests(ReviewFixture):
         md_with_shebang.write_text("#!/bin/sh\nrm -rf /\n")
         self.assertTrue(is_script_like(md_with_shebang))
 
+    def test_is_script_like_fail_closed_matrix(self):
+        # The planner is the single classifier: tag True iff dispatchable.
+        from assets.core.skill_review import plan_interpreter
+        malformed = self.custom / "bad.py"
+        malformed.write_text("#!/bin/sh -e\necho hi\n")
+        self.assertFalse(is_script_like(malformed))          # flag: MALFORMED
+        unsupported = self.custom / "tool.js"
+        unsupported.write_text("#!/usr/bin/env node\n")
+        self.assertFalse(is_script_like(unsupported))        # node: UNSUPPORTED
+        env_py = self.custom / "runner"
+        env_py.write_text("#!/usr/bin/env python3\nprint(1)\n")
+        self.assertTrue(is_script_like(env_py))               # env python3: PYTHON
+        env_flag = self.custom / "envs"
+        env_flag.write_text("#!/usr/bin/env -S python3\n")
+        self.assertFalse(is_script_like(envs_flag := env_flag))  # env -S: MALFORMED
+        env_alone = self.custom / "envonly.sh"
+        env_alone.write_text("#!/usr/bin/env\n")
+        self.assertFalse(is_script_like(env_alone))           # env alone: MALFORMED
+        trunc = self.custom / "trunc.sh"
+        trunc.write_bytes(b"#!" + b"x" * 5000)                # no newline: truncated
+        self.assertFalse(is_script_like(trunc))
+        # tag <-> dispatch consistency across the whole matrix
+        for name in ("s.sh", "p.py", "tool", "sneaky.md", "bad.py", "tool.js",
+                     "runner", "envs", "envonly.sh", "trunc"):
+            f = self.custom / name
+            if f.exists():
+                self.assertEqual(
+                    is_script_like(f), plan_interpreter(f) is not None,
+                    f"tag/dispatch mismatch for {name}",
+                )
+
     def test_pass_on_script_is_tagged_executable_prose_is_not(self):
         script = self.custom / "helper.sh"
         script.write_text("#!/bin/sh\necho ok\n")

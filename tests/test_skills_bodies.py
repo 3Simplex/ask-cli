@@ -115,6 +115,121 @@ class BodyFixtureMixin(unittest.TestCase):
         ))
 
 
+class SkillDispatchMatrixTests(BodyFixtureMixin):
+    """Dispatch honors the planner: ONE classifier for tagging and execution.
+
+    Every case goes through the real wrap_tool_call -> run_handler path with
+    create_subprocess_shell captured, so the assertions are on the exact
+    command string the run tool receives.
+    """
+
+    def setUp(self):
+        super().setUp()
+        import assets.tools.run as run_mod
+        self._run_mod = run_mod
+        orig_disp = run_mod.dispatch_evaluator
+        orig_subproc = asyncio.create_subprocess_shell
+        async def _pass_eval(*a, **kw):
+            return type("_R", (), {"passed": True, "reasoning": "ok"})()
+        self.launched = []
+        class _FakeProc:
+            async def communicate(self):
+                return b"DISPATCH_OK\n", b""
+        async def _fake_shell(cmd, **kw):
+            self.launched.append(cmd)
+            return _FakeProc()
+        run_mod.dispatch_evaluator = _pass_eval
+        asyncio.create_subprocess_shell = _fake_shell
+        self.addCleanup(setattr, run_mod, "dispatch_evaluator", orig_disp)
+        self.addCleanup(setattr, asyncio, "create_subprocess_shell", orig_subproc)
+
+    def _script_skill(self, name, filename, content, where=None):
+        d = (where or self.builtin) / name
+        (d / "scripts").mkdir(parents=True)
+        (d / "SKILL.md").write_text(skill_file(name))
+        script = d / "scripts" / filename
+        script.write_bytes(content.encode() if isinstance(content, str) else content)
+        self.approve(d / "SKILL.md")
+        self.approve(script)
+        return script
+
+    def run_script(self, name, filename):
+        agent = self.make_agent(state_name="s2")
+        # run_handler's confirmation flow acquires ctx.ui_lock unconditionally
+        # (assets/tools/run.py) and consults auto_approve_default; wire both
+        # so dispatch tests exercise the launch path, like the sandbox tests.
+        agent.ctx.ui_lock = asyncio.Lock()
+        agent.ctx.config["auto_approve_default"] = True
+        return self.run_tool(
+            agent, "run", {"command": f"skill://{name}/scripts/{filename}"},
+        )
+
+    def test_bash_extension_dispatches_to_bash(self):
+        self._script_skill("bskill", "helper.bash", "# echo bash\n")
+        res = self.run_script("bskill", "helper.bash")
+        self.assertIn("DISPATCH_OK", res["content"])
+        # which() resolved 'bash' to an absolute path at dispatch (invariant:
+        # resolution happens here, never in the review path)
+        self.assertEqual(os.path.basename(self.launched[0].split()[0]), "bash")
+
+    def test_python_shebang_on_py_extension_declares_sh_so_runs_under_sh(self):
+        self._script_skill("shpy", "helper.py", b"#!/bin/sh\necho sh\n")
+        res = self.run_script("shpy", "helper.py")
+        self.assertIn("DISPATCH_OK", res["content"])
+        self.assertEqual(os.path.basename(self.launched[0].split()[0]), "sh")
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", self.launched[0])
+
+    def test_extensionless_python_shebang_gets_sys_executable_and_env_guard(self):
+        import sys as _sys
+        self._script_skill("envpy", "runner", b"#!/usr/bin/env python3\nprint(1)\n")
+        res = self.run_script("envpy", "runner")
+        self.assertIn("DISPATCH_OK", res["content"])
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1 ", self.launched[0])
+        self.assertIn(f"{_sys.executable} -B ", self.launched[0])
+
+    def test_executable_py_without_shebang_keeps_bytecode_hygiene(self):
+        script = self._script_skill("xpy", "helper.py", b"print(1)\n")
+        script.chmod(0o755)
+        import sys as _sys
+        res = self.run_script("xpy", "helper.py")
+        self.assertIn("DISPATCH_OK", res["content"])
+        self.assertIn("PYTHONDONTWRITEBYTECODE=1 ", self.launched[0])
+        self.assertIn(f"{_sys.executable} -B ", self.launched[0])
+
+    def test_sh_shebang_has_no_python_env_guard(self):
+        self._script_skill("shsk", "helper.sh", b"#!/bin/sh\necho ok\n")
+        self.run_script("shsk", "helper.sh")
+        self.assertEqual(os.path.basename(self.launched[0].split()[0]), "sh")
+        self.assertNotIn("PYTHONDONTWRITEBYTECODE", self.launched[0])
+
+    def test_stale_executable_record_on_undispatchable_content_fails_closed(self):
+        # A record from the pre-planner era can carry executable:True for
+        # content the new classifier rejects (malformed shebang on .py).
+        # Authorization passes on the stale tag, but dispatch must still fail
+        # closed — the plan is the runtime backstop for stale records.
+        script = self._script_skill("stalepy", "helper.py", b"#!/bin/sh -e\necho hi\n")
+        from assets.core.skill_review import make_record, resolve_store, write_record
+        name, record = make_record(script, verdict="PASS")
+        record["executable"] = True   # simulate the pre-planner stale tag
+        store = resolve_store(script, builtin_dir=self.builtin, custom_dir=self.custom)
+        write_record(store, name, record)
+        res = self.run_script("stalepy", "helper.py")
+        self.assertIn("no supported interpreter", res["content"])
+        self.assertEqual(self.launched, [])
+
+    def test_missing_interpreter_on_path_reports_clearly(self):
+        import shutil as _shutil
+        self._script_skill("bashsk", "helper.bash", b"# echo bash\n")
+        orig_which = _shutil.which
+        _shutil.which = lambda prog, *a, **kw: None if prog == "bash" else orig_which(prog, *a, **kw)
+        try:
+            res = self.run_script("bashsk", "helper.bash")
+        finally:
+            _shutil.which = orig_which
+        self.assertIn("requires 'bash'", res["content"])
+        self.assertIn("not available on PATH", res["content"])
+        self.assertEqual(self.launched, [])
+
 class SkillBackstopContainmentTests(BodyFixtureMixin):
     """The skill:// access backstop (site 3) with the trust gate disabled.
 

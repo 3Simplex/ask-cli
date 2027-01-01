@@ -17,6 +17,7 @@ different domain).
 """
 
 import os
+import sys
 import json
 from datetime import datetime, timezone
 from pathlib import Path
@@ -42,33 +43,100 @@ TRUST_MODES = ("enforce", "warn", "lint", "off")
 DEFAULT_TRUST_MODE = "enforce"
 
 
-_SCRIPT_SUFFIXES = frozenset({".sh", ".bash", ".py"})
+def _parse_shebang(line1: bytes):
+    """Classify a #! line (WITHOUT the leading b'#!' bytes). Returns (kind, interp).
+
+    kind in {"PYTHON", "SH", "BASH", "UNSUPPORTED", "MALFORMED"} — ALWAYS a
+    2-tuple so callers can unpack safely. Strict arity: 1 token, or 2 tokens
+    with basename(parts[0])=="env" (covers /usr/bin/env AND nix-rewritten
+    .../bin/env — STRICTER than _normalize_shebang in skills.py, which matches
+    only the two literal forms; the hash path does not need the env-wrapper
+    identity, dispatch does). Flags (`sh -e`, `env -S ...`) and an empty or
+    absent interpreter -> MALFORMED. The truncation guard inspects the RAW
+    bytes BEFORE decode/strip (strip() would delete the very newline the
+    guard checks for).
+    """
+    if len(line1) >= 4096 and not line1.endswith(b"\n"):
+        return ("MALFORMED", None)
+    parts = line1.decode("utf-8", "replace").strip().split()
+    if len(parts) == 2:
+        if os.path.basename(parts[0]) != "env":
+            return ("MALFORMED", None)
+        interp = parts[1]
+    elif len(parts) == 1:
+        interp = parts[0]
+    else:
+        return ("MALFORMED", None)
+    base = os.path.basename(interp)
+    if base in ("python", "python3") or (base.startswith("python3.") and base[8:].isdigit()):
+        return ("PYTHON", interp)
+    if base == "sh":
+        return ("SH", interp)
+    if base == "bash":
+        return ("BASH", interp)
+    return ("UNSUPPORTED", interp)
+
+
+def plan_interpreter(path):
+    """Ordered interpreter plan for a skill script, or None (fail closed).
+
+    Returns (prefix_tokens, uses_python); prefix excludes script path/args.
+    Order: a WELL-FORMED shebang wins (the declared interpreter is RE-PLANNED,
+    not direct-execed, so NixOS resolvability and -B are guaranteed instead of
+    left to kernel shebang resolution) -> extension map -> +x with no declared
+    interpreter -> None. MALFORMED/UNSUPPORTED is a HARD STOP (beats +x and
+    extension). The b"#!" prefix is consumed here with read(2); the parser
+    receives the FULL remaining line (no second slice).
+
+    Tradeoff (accepted): version-specific python shebangs are honored only in
+   sofar as the harness interpreter satisfies the script; the harness runtime
+    is the supported target.
+
+    shutil.which() MUST NOT be called here (or anywhere in the review path):
+    review records stay deterministic and machine-independent. Dispatch
+    resolves interpreter availability at run time only.
+    """
+    p = Path(path)
+    if not p.is_file():
+        return None
+    try:
+        with open(p, "rb") as f:
+            if f.read(2) == b"#!":
+                kind, _interp = _parse_shebang(f.readline(4096))
+                if kind == "PYTHON":
+                    return ([sys.executable, "-B"], True)
+                if kind == "SH":
+                    return (["sh"], False)
+                if kind == "BASH":
+                    return (["bash"], False)
+                return None          # MALFORMED or UNSUPPORTED -> fail closed
+        # no shebang: extension / exec-bit map. Permission bits are an INPUT
+        # only: the tag freezes at review time, bound to the content hash like
+        # the verdict (chmod after review does not change the record).
+        sfx = p.suffix.lower()
+        if sfx == ".py":
+            return ([sys.executable, "-B"], True)
+        if sfx == ".sh":
+            return (["sh"], False)
+        if sfx == ".bash":
+            return (["bash"], False)
+        if os.access(p, os.X_OK):
+            return ([], False)       # executable, no declared interpreter
+        return None
+    except OSError:
+        return None
 
 
 def is_script_like(path) -> bool:
     """Structural classifier behind the review-time `executable` tag.
 
-    NOT a permission list: True only means the file is shaped like an
-    executable (known script extension, executable bit, or a shebang line),
-    so it can still need a PASS safety review to earn the tag. False means
-    the file can never be tagged executable — prose and docs stay
-    read-only no matter what review says.
-
-    Permission bits are an INPUT to classification only: the tag freezes at
-    review time, bound to the content hash like the verdict. chmod -x after
-    a tagged review does not clear the tag, and chmod +x on an untagged doc
-    does not earn one — the record (and its safety review) is what decided.
+    True iff the dispatch planner can plan an interpreter for the file:
+    review-time tagging and run-time dispatch share ONE structural fact, so
+    a file tagged executable is always dispatchable (and vice versa). False
+    means the file can never earn the tag — prose, docs, and malformed or
+    unsupported shebangs stay unrunnable no matter what review says.
     """
-    p = Path(path)
-    try:
-        if p.suffix.lower() in _SCRIPT_SUFFIXES:
-            return True
-        if p.is_file() and os.access(p, os.X_OK):
-            return True
-        with open(p, "rb") as f:  # binary: never decode a huge single-line file for 2 bytes
-            return f.read(2) == b"#!"
-    except OSError:
-        return False
+    return plan_interpreter(path) is not None
 
 
 def entry_file(path) -> Path:
