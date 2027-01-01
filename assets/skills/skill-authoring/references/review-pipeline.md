@@ -60,6 +60,9 @@ the skill's trust domain by the `skill_hash` hook after `skill_lint`
 fires; the verdict is bound to the content hash by being recorded
 together. The skill file is never mutated. A `FAIL` record carries
 its reasoning so the gate fails fast on the same failing content.
+A `PASS` on script-like content (known script extension, exec bit, or
+a well-formed shebang) also carries an `executable` tag; `run`
+requires it, so prose is never runnable whatever a reviewer says.
 
 ## Hash behavior
 
@@ -100,13 +103,15 @@ and checks each companion file lazily when accessed via `read` or
   - `lint` → kept in the catalog; accessing it via `skill://`
     triggers `skill_lint` on that file (PASS re-approves; FAIL
     caches the FAIL and blocks the tool call).
+- **Superseded** (hash matches but the record's evaluator version is
+  not current): reviewed under older rules; handled exactly like
+  Tampered — fail closed until re-reviewed.
 - **Unapproved** (no record):
   - `enforce` (default) → blocked from the catalog (companion files
     blocked on `skill://`).
   - `warn` → noted and kept; `skill://` access triggers
     `skill_lint` but is advisory only (verdict audited, call
-    proceeds). Use `warn` when you accept unreviewed skills and
-    want a report, not intervention.
+    proceeds).
   - `lint` → noted and kept; accessing the entry or a companion
     file via `skill://` triggers `skill_lint` once for that file
     (PASS approves and returns/runs it; FAIL blocks it).
@@ -133,17 +138,11 @@ In `warn` mode the same trigger fires but every outcome is
 advisory — the verdict is recorded and audited, and the load/run
 proceeds regardless.
 
-Practical consequences for authoring:
-
-- You can ship a draft skill straight into the custom directory and
-  it will be reviewed on first use — but a FAIL blocks the skill in
-  production with its reasoning surfaced in the catalog note.
-- Reviewing up front (`ask -e skill_lint <path>`) is still
-  preferable for anything you intend to rely on: it surfaces the
-  verdict before the agent hits it mid-task.
-- Editing any file (SKILL.md, a reference, a script) invalidates
-  that file's hash and re-opens review; untouched companion files
-  keep their records.
+Practical consequences: draft skills in the custom directory are
+reviewed on first use (a FAIL blocks them, reasoning in the catalog
+note); reviewing up front is still preferable for anything you rely
+on. Editing any file re-opens review for that file; untouched
+companions keep their records.
 
 ## Extension configuration
 

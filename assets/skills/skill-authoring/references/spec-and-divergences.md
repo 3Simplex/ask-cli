@@ -73,6 +73,15 @@ The spec has no review or trust model. The harness adds:
   shebang normalization for Nix compatibility.
 - **Trust stores** — two stores (developer and user), never mixed.
   A PASS verdict writes a record binding the verdict to the hash.
+- **`executable` tag** — decided at review time and bound to the
+  content hash: only a `PASS` on script-like content (known script
+  extension, exec bit, or a well-formed shebang) earns it. `run`
+  requires the tag on the target file's record, so trusted prose
+  stays readable and unrunnable.
+- **Superseded verdict** — a record whose `evaluator_version` is not
+  the current one was reviewed under older rules; it fails closed
+  (like Tampered) until re-reviewed, which is how store migrations
+  happen when review rules change.
 - **Runtime trust gate** — catalog entries are checked against
   their store on every scan. What is blocked depends on the trust
   mode (`"enforce"` default, `"warn"`, `"lint"`, `"off"`):
