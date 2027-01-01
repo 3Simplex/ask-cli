@@ -166,7 +166,10 @@ class SymlinkEscapeTests(unittest.TestCase):
         self.assertEqual([s.name for s in kept], ["inertlink"])
         self.assertFalse(any("symlink" in n for n in notes), notes)
         from assets.core.skill_review import trust_record
-        verdict, _rec = trust_record(d / "references" / "broken.md", "inertlink/references/broken.md")
+        verdict, _rec = trust_record(
+            d / "references" / "broken.md", "inertlink/references/broken.md",
+            builtin_dir=self.builtin, custom_dir=self.custom,
+        )
         self.assertEqual(verdict, "unreadable")
 
     def test_builtin_broken_symlink_is_rejected(self):

@@ -88,9 +88,9 @@ def plan_interpreter(path):
     extension). The b"#!" prefix is consumed here with read(2); the parser
     receives the FULL remaining line (no second slice).
 
-    Tradeoff (accepted): version-specific python shebangs are honored only in
-   sofar as the harness interpreter satisfies the script; the harness runtime
-    is the supported target.
+    Tradeoff (accepted): version-specific python shebangs are honored only
+    insofar as the harness interpreter satisfies the script; the harness
+    runtime is the supported target.
 
     shutil.which() MUST NOT be called here (or anywhere in the review path):
     review records stay deterministic and machine-independent. Dispatch

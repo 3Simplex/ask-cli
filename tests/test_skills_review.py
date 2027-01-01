@@ -434,22 +434,23 @@ class ExecutableTagTests(ReviewFixture):
         self.assertTrue(is_script_like(env_py))               # env python3: PYTHON
         env_flag = self.custom / "envs"
         env_flag.write_text("#!/usr/bin/env -S python3\n")
-        self.assertFalse(is_script_like(envs_flag := env_flag))  # env -S: MALFORMED
+        self.assertFalse(is_script_like(env_flag))               # env -S: MALFORMED (3 tokens)
         env_alone = self.custom / "envonly.sh"
         env_alone.write_text("#!/usr/bin/env\n")
-        self.assertFalse(is_script_like(env_alone))           # env alone: MALFORMED
+        self.assertFalse(is_script_like(env_alone))           # env alone: UNSUPPORTED ("env" is not a supported interpreter) — fails closed either way
         trunc = self.custom / "trunc.sh"
         trunc.write_bytes(b"#!" + b"x" * 5000)                # no newline: truncated
         self.assertFalse(is_script_like(trunc))
-        # tag <-> dispatch consistency across the whole matrix
-        for name in ("s.sh", "p.py", "tool", "sneaky.md", "bad.py", "tool.js",
-                     "runner", "envs", "envonly.sh", "trunc"):
+        # tag <-> dispatch consistency across every fixture THIS method
+        # creates — hard existence check: a fixture may never be silently
+        # skipped (an if-exists guard here once skipped 5 of 10 entries).
+        for name in ("bad.py", "tool.js", "runner", "envs", "envonly.sh", "trunc.sh"):
             f = self.custom / name
-            if f.exists():
-                self.assertEqual(
-                    is_script_like(f), plan_interpreter(f) is not None,
-                    f"tag/dispatch mismatch for {name}",
-                )
+            self.assertTrue(f.exists(), f"fixture {name} missing")
+            self.assertEqual(
+                is_script_like(f), plan_interpreter(f) is not None,
+                f"tag/dispatch mismatch for {name}",
+            )
 
     def test_pass_on_script_is_tagged_executable_prose_is_not(self):
         script = self.custom / "helper.sh"
