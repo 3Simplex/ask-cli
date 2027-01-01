@@ -47,12 +47,12 @@ def _parse_shebang(line1: bytes):
     """Classify a #! line (WITHOUT the leading b'#!' bytes). Returns (kind, interp).
 
     kind in {"PYTHON", "SH", "BASH", "UNSUPPORTED", "MALFORMED"} — ALWAYS a
-    2-tuple so callers can unpack safely. Strict arity: 1 token, or 2 tokens
-    with basename(parts[0])=="env" (covers /usr/bin/env AND nix-rewritten
-    .../bin/env — STRICTER than _normalize_shebang in skills.py, which matches
-    only the two literal forms; the hash path does not need the env-wrapper
-    identity, dispatch does). Flags (`sh -e`, `env -S ...`) and an empty or
-    absent interpreter -> MALFORMED. The truncation guard inspects the RAW
+    2-tuple so callers can unpack safely. The ARITY check is strict: exactly
+    1 token, or 2 tokens with basename(parts[0])=="env" — that env match is
+    BROADER than _normalize_shebang in skills.py (which accepts only the two
+    literal forms; it need not resolve the wrapper identity for hashing,
+    dispatch does). Flags (`sh -e`, `env -S ...`) and an empty or absent
+    interpreter -> MALFORMED. The truncation guard inspects the RAW
     bytes BEFORE decode/strip (strip() would delete the very newline the
     guard checks for).
     """

@@ -782,7 +782,7 @@ class SkillsExtension(BaseToolExtension):
             if eff_ttl is None:
                 ttl_note = "retained"
             elif eff_ttl == 0:
-                ttl_note = "expired (ttl=0 — not retained)"
+                ttl_note = "expired: ttl=0, not retained"
             else:
                 ttl_note = f"ttl={eff_ttl} user turn(s)"
             try:

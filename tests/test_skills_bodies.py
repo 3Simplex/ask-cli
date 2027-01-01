@@ -172,7 +172,7 @@ class SkillDispatchMatrixTests(BodyFixtureMixin):
         # resolution happens here, never in the review path)
         self.assertEqual(os.path.basename(self.launched[0].split()[0]), "bash")
 
-    def test_python_shebang_on_py_extension_declares_sh_so_runs_under_sh(self):
+    def test_sh_shebang_on_py_extension_runs_under_sh(self):
         self._script_skill("shpy", "helper.py", b"#!/bin/sh\necho sh\n")
         res = self.run_script("shpy", "helper.py")
         self.assertIn("DISPATCH_OK", res["content"])
