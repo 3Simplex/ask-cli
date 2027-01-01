@@ -935,7 +935,24 @@ class PruneStaleRecordsTests(unittest.TestCase):
         prune_stale_records(store, builtin_dir=self.builtin, custom_dir=self.custom)
         self.assertIn("gone.md", log.read_text())
 
-
+    def test_external_checkout_store_prunes_without_injected_dirs(self):
+        # Mirror bug: resolve_store routes CONTENT by its ancestors, so its
+        # mirror (_owning_skills_dir_for_store) must feed the STORE PATH
+        # (inside the skills dir) to the structural check, not the skills
+        # dir itself — _structural_developer_base excludes the path itself.
+        # With builtin_dir=None this silently no-op'd pruning for stores in
+        # external checkouts (<repo>/assets/skills/reviews.json).
+        repo = self.root / "other-repo"
+        skills_dir = repo / "assets" / "skills"
+        skills_dir.mkdir(parents=True)
+        store = skills_dir / "reviews.json"
+        store.write_text(json.dumps({"gone.md": {"hash": "x", "verdict": "PASS"}}, indent=2) + "\n")
+        # The fixture's custom dir already exists and is NOT this store's
+        # owner: the external-checkout store must prune against the
+        # structural developer base, not the custom dir.
+        dropped = prune_stale_records(store, builtin_dir=None, custom_dir=str(self.custom))
+        self.assertEqual(dropped, ["gone.md"])
+        self.assertEqual(load_records(store), {})
 
 
 if __name__ == "__main__":

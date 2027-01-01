@@ -397,7 +397,7 @@ def _owning_skills_dir_for_store(store_path, builtin_dir=None, custom_dir=None) 
     custom dir is owned by it; anything else owns nothing.
     """
     store = Path(store_path).resolve()
-    base = _resolve_developer_base(store.parent, builtin_dir=builtin_dir)
+    base = _resolve_developer_base(store, builtin_dir=builtin_dir)
     if base is not None:
         return Path(base)
     if custom_dir is None:
