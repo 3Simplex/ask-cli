@@ -313,11 +313,17 @@ class RegistrationTests(unittest.TestCase):
             )
 
     def test_tilde_paths_in_extension_config_expand(self):
-        agent = self.make_agent(extra_ext={"builtin_dir": "~/b_skills", "custom_dir": "~/c_skills"}) if hasattr(self, "make_agent") else None
-        if agent is not None:
-            ext = _skills_ext(agent)
-            self.assertNotIn("~", str(ext._builtin_dir()))
-            self.assertNotIn("~", str(ext._custom_dir(agent)))
+        # RegistrationTests extends unittest.TestCase (no FixtureMixin), so
+        # the old hasattr(self, "make_agent") guard was always False and this
+        # test silently asserted nothing. Construct the agent directly, the
+        # way ToolSchemaTests does.
+        agent = _make_agent(
+            profile_ext={"skills": {"builtin_dir": "~/b_skills", "custom_dir": "~/c_skills"}},
+        )
+        ext = _skills_ext(agent)
+        self.assertIsNotNone(ext)
+        self.assertNotIn("~", str(ext._builtin_dir()))
+        self.assertNotIn("~", str(ext._custom_dir(agent)))
 
 
 
